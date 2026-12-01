@@ -54,6 +54,40 @@ function formatBytes(bytes: number, dec = 1): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dec))} ${s[i]}`;
 }
 
+/**
+ * Describes the account's storage limit in the provider's own terms.
+ *
+ * The three cases are kept apart on purpose. An account with no limit is not
+ * the same as an account whose limit could not be read, and neither is the
+ * same as an account that is full.
+ */
+function describeQuota(provider: ProviderRecord): string {
+  if (provider.quota_limit === 'Unlimited') {
+    return 'Unlimited';
+  }
+  if (provider.quota_limit === 'NotReported') {
+    return provider.kind === 'GoogleDrive'
+      ? 'Not reported by Google'
+      : 'Not exposed by Bot API';
+  }
+  return `${formatBytes(provider.used_quota_bytes)} / ${formatBytes(provider.total_quota_bytes)}`;
+}
+
+/**
+ * The part of the free space that existing disks have not already reserved.
+ *
+ * Shown separately because it is the figure that limits the next disk: the
+ * account may have plenty free, but if the disks already on it are allowed to
+ * grow into that space, there is nothing left to promise a new one.
+ */
+function describeReserve(provider: ProviderRecord): string | null {
+  if (typeof provider.quota_limit !== 'object') return null;
+  if (provider.available_for_new_disk_bytes >= provider.available_quota_bytes) {
+    return null;
+  }
+  return `${formatBytes(provider.available_for_new_disk_bytes)} available for a new disk`;
+}
+
 export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   disks,
   providers,
@@ -499,10 +533,13 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                   <div>
                     <span className="text-[11px] font-semibold text-zinc-400 block">Storage Quota</span>
                     <span className="font-bold text-zinc-900 mt-0.5 block">
-                      {p.total_quota_bytes > 0
-                        ? `${formatBytes(p.used_quota_bytes)} / ${formatBytes(p.total_quota_bytes)}`
-                        : isGDrive ? 'Not reported by Google' : 'Not exposed by Bot API'}
+                      {describeQuota(p)}
                     </span>
+                    {describeReserve(p) && (
+                      <span className="text-[10px] font-medium text-zinc-500 mt-0.5 block">
+                        {describeReserve(p)}
+                      </span>
+                    )}
                   </div>
                   <div>
                     <span className="text-[11px] font-semibold text-zinc-400 block">Chunk Transport</span>
@@ -511,9 +548,9 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
                     </span>
                   </div>
                   <div>
-                    <span className="text-[11px] font-semibold text-zinc-400 block">Security Status</span>
-                    <span className="font-bold text-zinc-900 mt-0.5 block">
-                      Credentials DPAPI-encrypted at rest; per-disk AES-256-GCM chunk encryption
+                    <span className="text-[11px] font-semibold text-zinc-400 block">Account</span>
+                    <span className="font-bold text-zinc-900 mt-0.5 block truncate">
+                      {p.account_identity ?? 'Not reported by the provider'}
                     </span>
                   </div>
                 </div>

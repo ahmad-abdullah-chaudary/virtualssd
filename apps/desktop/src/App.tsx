@@ -152,6 +152,11 @@ async function callTauri<T>(cmd: string, args?: Record<string, unknown>): Promis
       error_message: 'Browser preview mode: real OAuth not performed. Run tauri dev to test real backend.',
       total_quota_bytes: 0,
       used_quota_bytes: 0,
+      available_quota_bytes: 0,
+      available_for_new_disk_bytes: 0,
+      quota_limit: 'NotReported',
+      account_identity: null,
+      last_verified_at: null,
     };
     const existing = getLocalProviders();
     saveLocalProviders([...existing, record]);
@@ -168,10 +173,19 @@ async function callTauri<T>(cmd: string, args?: Record<string, unknown>): Promis
       error_message: 'Browser preview mode: real Bot API not called. Run tauri dev to test real backend.',
       total_quota_bytes: 0,
       used_quota_bytes: 0,
+      available_quota_bytes: 0,
+      available_for_new_disk_bytes: 0,
+      quota_limit: 'NotReported',
+      account_identity: null,
+      last_verified_at: null,
     };
     const existing = getLocalProviders();
     saveLocalProviders([...existing, record]);
     return record as unknown as T;
+  }
+
+  if (cmd === 'refresh_provider_quotas') {
+    return getLocalProviders() as unknown as T;
   }
 
   if (cmd === 'verify_provider') {
@@ -352,12 +366,32 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  // Re-read the account quotas. The quota decides the largest disk that can
+  // be created, so it must not be a figure from the last poll.
+  const refreshQuotas = useCallback(async () => {
+    try {
+      const records = await callTauri<ProviderRecord[]>('refresh_provider_quotas');
+      setProviders(records);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.info(`[VirtualSSD] quota refresh did not complete: ${msg}`);
+    }
+  }, []);
+
   // Initial load plus polling at the interval chosen in Settings.
   useEffect(() => {
     loadData();
     const interval = setInterval(loadData, settings.telemetry_poll_interval_ms);
     return () => clearInterval(interval);
   }, [loadData, settings.telemetry_poll_interval_ms]);
+
+  // The quota is refreshed on its own slower schedule. It costs a request per
+  // provider, and the figure changes only when the account's storage does.
+  useEffect(() => {
+    refreshQuotas();
+    const interval = setInterval(refreshQuotas, 60_000);
+    return () => clearInterval(interval);
+  }, [refreshQuotas]);
 
   // ── Real backend engine log stream ─────────────────────────────────────────
   //
@@ -434,6 +468,43 @@ export const App: React.FC = () => {
       const msg = e instanceof Error ? e.message : String(e);
       setEngineLogError(`Could not clear the backend log buffer: ${msg}`);
     }
+  }, []);
+
+  // ── Provider status stream ──────────────────────────────────────────────────
+  //
+  // The backend watches the providers in the background and pushes the new
+  // state whenever a connection or a quota changed. The window therefore
+  // shows the real state without waiting for the next poll.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+      return;
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const stop = await listen<ProviderRecord[]>('provider-status', (event) => {
+          if (disposed) return;
+          setProviders(event.payload);
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.info(`[VirtualSSD] provider status stream unavailable: ${msg}`);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // ── Disk actions ────────────────────────────────────────────────────────────
@@ -749,6 +820,9 @@ export const App: React.FC = () => {
       });
       setTimeout(() => setNotification(null), 6000);
       await loadData();
+      // The new disk has taken up room on the account, so the free space has
+      // changed. Re-read it before the next disk is created.
+      await refreshQuotas();
       // The provider may report something that did not work even though the
       // disk was created. Show it rather than hiding it.
       report.warnings.forEach((warning) => {
@@ -756,8 +830,10 @@ export const App: React.FC = () => {
         setTimeout(() => setNotification(null), 12000);
       });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setError(`Disk creation failed: ${msg}`);
+      // The Create Disk dialog shows the reason next to the form, so the
+      // global banner would only repeat it. The error is re-thrown so the
+      // dialog does not report a disk that was never created.
+      throw e;
     }
   };
 

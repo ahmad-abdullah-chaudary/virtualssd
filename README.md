@@ -283,8 +283,10 @@ Get-AuthenticodeSignature .\VirtualSSD-setup.exe | Format-List Status, SignerCer
      **channel** where the bot is an administrator, so disks can be
      discovered from another machine automatically.
 3. **Open Disks & Volumes → New Disk.** Name it, pick a capacity, choose the
-   provider. The manifest is published immediately, so the disk is
-   discoverable from another machine right away.
+   provider. The dialog reads the account's real free space and will not offer
+   a capacity that does not fit; the backend refuses one too. The manifest is
+   published immediately, so the disk is discoverable from another machine
+   right away.
 4. **Restart as administrator** (button in the header or on the Settings
    page). Attaching a VHDX is a privileged Windows operation.
 5. **Mount.** VirtualSSD creates the VHDX, attaches it, initializes GPT,
@@ -395,6 +397,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\create-dev-certificate.ps1
 | **Access is denied when mounting** | Attaching a VHDX needs administrator rights. Use **Restart as administrator** in the header or on the Settings page. |
 | **The disk shows as Offline in Disk Management** | Windows storage policy set the new disk offline. In an elevated PowerShell: `Get-Disk \| Where-Object FriendlyName -like "*VirtualSSD*" \| Set-Disk -IsOffline $false -IsReadOnly $false` |
 | **Google Drive rate limit (403)** | Too many requests in a short window. The error is classified as `RateLimited`, not as a generic failure. |
+| **A disk cannot be created because it does not fit** | The account's real free space is smaller than the requested capacity. The message names the limit, the usage and what is left. Free up space or create a smaller disk. |
 | **Telegram says "not exposed by Bot API" for quota** | The Bot API genuinely does not expose account storage quota. The UI reports that instead of inventing a number. |
 | **"Windows protected your PC"** | SmartScreen reputation, not tampering. Verify the signature, then **More info → Run anyway**. |
 | **The app closed but it is still running** | Closing the window hides it to the system tray. Use **Quit VirtualSSD** in the tray menu to exit. |
@@ -415,7 +418,8 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 - **Integrity audits verify locally present chunks.** Remote chunks are
   verified during restore, not downloaded for an audit.
 - **Telegram Bot API cannot report account storage quota.** The UI says
-  "Not exposed by Bot API" and stores `0`.
+  "Not exposed by Bot API" and applies no cap, because there is no real limit
+  to apply.
 - **No kernel-mode virtual disk driver or Windows service is shipped.** VHDX
   attachment uses the Windows Virtual Disk API and requires administrator
   privileges. The prototypes under `archive/` are quarantined and excluded

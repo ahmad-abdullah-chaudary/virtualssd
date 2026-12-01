@@ -52,11 +52,7 @@ impl CloudStorageProvider for RecordingProvider {
     }
 
     async fn get_quota(&self) -> Result<StorageQuota, ProviderError> {
-        Ok(StorageQuota {
-            total_bytes: 1024 * 1024 * 1024 * 1024,
-            used_bytes: 0,
-            available_bytes: 1024 * 1024 * 1024 * 1024,
-        })
+        Ok(StorageQuota::limited(1024 * 1024 * 1024 * 1024, 0))
     }
 
     async fn upload_chunk(

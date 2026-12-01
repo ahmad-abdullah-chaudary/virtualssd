@@ -146,6 +146,19 @@ export interface TransferJob {
   attempt: number;
 }
 
+/**
+ * What a provider reported about the account's storage limit.
+ *
+ * - `Limited` — the provider reported a concrete byte limit.
+ * - `Unlimited` — the account has no limit.
+ * - `NotReported` — the provider does not expose one, or the granted scope is
+ *   too narrow to read it. Nothing can be enforced in this case.
+ */
+export type QuotaLimit =
+  | { Limited: number }
+  | 'Unlimited'
+  | 'NotReported';
+
 /** Matches Rust ProviderRecord returned by the Tauri backend */
 export interface ProviderRecord {
   id: string;
@@ -155,6 +168,19 @@ export interface ProviderRecord {
   error_message: string | null;
   total_quota_bytes: number;
   used_quota_bytes: number;
+  /** The bytes that can still be written. Zero when the limit is unknown. */
+  available_quota_bytes: number;
+  /**
+   * The capacity that can still be committed to a new disk, once every
+   * existing disk on this provider is allowed for. This is the figure the
+   * Create Disk dialog caps the capacity at.
+   */
+  available_for_new_disk_bytes: number;
+  quota_limit: QuotaLimit;
+  /** The account the provider is connected as, when it can report one. */
+  account_identity: string | null;
+  /** When the connection was last checked, as a Unix timestamp. */
+  last_verified_at: number | null;
 }
 
 /** Legacy type kept for compatibility */

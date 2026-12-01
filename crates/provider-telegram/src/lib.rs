@@ -4,13 +4,14 @@
 //! mapping chunk indices to Telegram message and file identifiers.
 //!
 //! The Telegram Bot API does not expose account storage quota, so `get_quota`
-//! reports an explicit error instead of inventing a number.
+//! reports `NotReported` instead of inventing a number.
 
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use virtualssd_integrity::ChunkChecksum;
 use virtualssd_manifest::DiskManifest;
 use virtualssd_provider_contract::{
-    CloudStorageProvider, ProviderError, StorageQuota, UploadResult,
+    resilience::RetryPolicy, CloudStorageProvider, ProviderError, StorageQuota, UploadResult,
 };
 use zeroize::Zeroize;
 
@@ -113,6 +114,11 @@ pub struct TelegramProvider {
     /// Non-fatal problems reported by the last operation, for example a
     /// manifest index that could not be pinned.
     warnings: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Whether the pin capability has been checked. Checking it costs three
+    /// Bot API requests, and the background watchdog verifies connections
+    /// every minute, so it runs once per provider instance rather than on
+    /// every health check.
+    pin_checked: AtomicBool,
 }
 
 impl std::fmt::Debug for TelegramProvider {
@@ -185,13 +191,20 @@ impl TelegramProvider {
             db: Arc::new(Mutex::new(conn)),
             manifest_lock: tokio::sync::Mutex::new(()),
             warnings: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pin_checked: AtomicBool::new(false),
         })
     }
 
     /// Records a non-fatal problem so the caller can report it to the user.
+    ///
+    /// Repeats are dropped. A problem that persists would otherwise be
+    /// recorded again on every health check and shown as a wall of identical
+    /// warnings.
     fn push_warning(&self, warning: String) {
         let mut warnings = self.warnings.lock().unwrap();
-        warnings.push(warning);
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
     }
 
     /// Reports why the bot cannot pin messages in the storage chat, if that is
@@ -932,19 +945,29 @@ impl CloudStorageProvider for TelegramProvider {
 
     async fn verify_connection(&self) -> Result<(), ProviderError> {
         let token = self.bot_token()?;
-        let res = self
-            .client
-            .get(format!("{TELEGRAM_API_BASE}/bot{token}/getMe"))
-            .send()
-            .await
-            .map_err(|e| self.network_error("Telegram getMe failed", e))?;
 
-        let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+        // A handshake that fails because the connection dropped tells the
+        // user nothing about the bot. Repeating it distinguishes a genuine
+        // problem from a bad moment on the network.
+        let policy = RetryPolicy::quick();
+        let body = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            let res = self
+                .client
+                .get(format!("{TELEGRAM_API_BASE}/bot{token}/getMe"))
+                .send()
+                .await
+                .map_err(|e| self.network_error("Telegram getMe failed", e))?;
 
-        if !status.is_success() {
-            return Err(self.map_api_error(status, &body, "getMe"));
-        }
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+
+            if !status.is_success() {
+                return Err(self.map_api_error(status, &body, "getMe"));
+            }
+
+            Ok(body)
+        })
+        .await?;
 
         // A 200 is only trusted when the body actually confirms the bot.
         let parsed = self.parse_api_response(&body, "getMe")?;
@@ -960,14 +983,21 @@ impl CloudStorageProvider for TelegramProvider {
             // automatically. A bot can only pin in a channel, or in a group
             // where it is an administrator, so warn early instead of letting
             // the first disk creation fail.
-            if let Some(reason) = self.pin_capability_problem(token).await {
-                let warning = format!(
-                    "The bot cannot pin messages in chat {}. Another machine will not \
-                     discover disks automatically; import them by disk ID instead. {reason}",
-                    self.config.storage_chat_id
-                );
-                tracing::warn!("{warning}");
-                self.push_warning(warning);
+            //
+            // The check costs extra Bot API requests, so it runs once per
+            // provider instance. The background watchdog verifies the
+            // connection every minute; repeating the capability check that
+            // often would waste the bot's rate limit for no new information.
+            if !self.pin_checked.swap(true, Ordering::SeqCst) {
+                if let Some(reason) = self.pin_capability_problem(token).await {
+                    let warning = format!(
+                        "The bot cannot pin messages in chat {}. Another machine will not \
+                         discover disks automatically; import them by disk ID instead. {reason}",
+                        self.config.storage_chat_id
+                    );
+                    tracing::warn!("{warning}");
+                    self.push_warning(warning);
+                }
             }
             Ok(())
         } else {
@@ -977,18 +1007,55 @@ impl CloudStorageProvider for TelegramProvider {
         }
     }
 
+    async fn get_account_identity(&self) -> Option<String> {
+        let token = self.bot_token().ok()?;
+        let policy = RetryPolicy::quick();
+        let body = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            let res = self
+                .client
+                .get(format!("{TELEGRAM_API_BASE}/bot{token}/getMe"))
+                .send()
+                .await
+                .map_err(|e| self.network_error("Telegram getMe failed", e))?;
+
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+
+            if !status.is_success() {
+                return Err(self.map_api_error(status, &body, "getMe"));
+            }
+
+            Ok(body)
+        })
+        .await
+        .ok()?;
+
+        let parsed = self.parse_api_response(&body, "getMe").ok()?;
+        let result = parsed.get("result")?;
+        let username = result.get("username").and_then(|value| value.as_str());
+        let first_name = result.get("first_name").and_then(|value| value.as_str());
+
+        match (username, first_name) {
+            (Some(username), Some(name)) => Some(format!("{name} (@{username})")),
+            (Some(username), None) => Some(format!("@{username}")),
+            (None, Some(name)) => Some(name.to_string()),
+            (None, None) => None,
+        }
+    }
+
     fn take_operation_warnings(&self) -> Vec<String> {
         let mut warnings = self.warnings.lock().unwrap();
         std::mem::take(&mut *warnings)
     }
 
     async fn get_quota(&self) -> Result<StorageQuota, ProviderError> {
-        // The Bot API has no endpoint for account storage quota. Do not invent
-        // a value; report that the quota is unavailable.
+        // The Bot API has no endpoint for account storage quota. That is a
+        // permanent property of the API, not a failure, so report it as
+        // "not reported" rather than as an error. Reporting an error would
+        // make a healthy connection look broken and would log a warning on
+        // every background check.
         self.bot_token()?;
-        Err(ProviderError::Internal(
-            "Telegram Bot API does not expose account storage quota".into(),
-        ))
+        Ok(StorageQuota::not_reported())
     }
 
     async fn upload_chunk(
@@ -1046,26 +1113,39 @@ impl CloudStorageProvider for TelegramProvider {
         }
 
         let filename = format!("chunk_{chunk_index}_{}.bin", checksum.hex_digest);
-        let part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(filename);
-        let form = reqwest::multipart::Form::new()
-            .text("chat_id", self.config.storage_chat_id.to_string())
-            .text("caption", format!("VirtualSSD {disk_id} #{chunk_index}"))
-            .part("document", part);
+        let chat_id = self.config.storage_chat_id.to_string();
+        let caption = format!("VirtualSSD {disk_id} #{chunk_index}");
+        let payload = data.to_vec();
 
-        let res = self
-            .client
-            .post(format!("{TELEGRAM_API_BASE}/bot{token}/sendDocument"))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| self.network_error("Telegram sendDocument failed", e))?;
+        // A failed upload is repeated when the failure was transient: a
+        // dropped connection or a FloodWait. Telegram answers 429 with the
+        // number of seconds to wait, and the shared policy honours it.
+        let policy = RetryPolicy::transfer();
+        let body = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            let part = reqwest::multipart::Part::bytes(payload.clone()).file_name(filename.clone());
+            let form = reqwest::multipart::Form::new()
+                .text("chat_id", chat_id.clone())
+                .text("caption", caption.clone())
+                .part("document", part);
 
-        let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+            let res = self
+                .client
+                .post(format!("{TELEGRAM_API_BASE}/bot{token}/sendDocument"))
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| self.network_error("Telegram sendDocument failed", e))?;
 
-        if !status.is_success() {
-            return Err(self.map_api_error(status, &body, "sendDocument"));
-        }
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+
+            if !status.is_success() {
+                return Err(self.map_api_error(status, &body, "sendDocument"));
+            }
+
+            Ok(body)
+        })
+        .await?;
 
         let parsed = self.parse_api_response(&body, "sendDocument")?;
         let message = parsed.get("result").ok_or_else(|| {
@@ -1147,48 +1227,61 @@ impl CloudStorageProvider for TelegramProvider {
         url.query_pairs_mut()
             .append_pair("file_id", remote_object_id);
 
-        let res = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| self.network_error("Telegram getFile failed", e))?;
+        // The lookup and the file download are both repeated when the failure
+        // was transient, because both are plain HTTP requests that a dropped
+        // connection can interrupt.
+        let policy = RetryPolicy::transfer();
+        let (_file_path, bytes) = virtualssd_provider_contract::resilience::retry(
+            &policy,
+            |_attempt| async {
+                let res = self
+                    .client
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .map_err(|e| self.network_error("Telegram getFile failed", e))?;
 
-        let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+                let status = res.status();
+                let body = res.text().await.unwrap_or_default();
 
-        if !status.is_success() {
-            return Err(self.map_api_error(status, &body, "getFile"));
-        }
+                if !status.is_success() {
+                    return Err(self.map_api_error(status, &body, "getFile"));
+                }
 
-        let parsed = self.parse_api_response(&body, "getFile")?;
-        let file_path = parsed
-            .get("result")
-            .and_then(|value| value.get("file_path"))
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                ProviderError::NotFound(format!(
-                    "Chunk #{chunk_index} for disk {disk_id} has no downloadable file path on Telegram"
-                ))
-            })?;
+                let parsed = self.parse_api_response(&body, "getFile")?;
+                let file_path = parsed
+                    .get("result")
+                    .and_then(|value| value.get("file_path"))
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        ProviderError::NotFound(format!(
+                            "Chunk #{chunk_index} for disk {disk_id} has no downloadable file path on Telegram"
+                        ))
+                    })?
+                    .to_string();
 
-        let download_res = self
-            .client
-            .get(format!("{TELEGRAM_API_BASE}/file/bot{token}/{file_path}"))
-            .send()
-            .await
-            .map_err(|e| self.network_error("Telegram file download failed", e))?;
+                let download_res = self
+                    .client
+                    .get(format!("{TELEGRAM_API_BASE}/file/bot{token}/{file_path}"))
+                    .send()
+                    .await
+                    .map_err(|e| self.network_error("Telegram file download failed", e))?;
 
-        let download_status = download_res.status();
-        if !download_status.is_success() {
-            let download_body = download_res.text().await.unwrap_or_default();
-            return Err(self.map_api_error(download_status, &download_body, "file download"));
-        }
+                let download_status = download_res.status();
+                if !download_status.is_success() {
+                    let download_body = download_res.text().await.unwrap_or_default();
+                    return Err(self.map_api_error(download_status, &download_body, "file download"));
+                }
 
-        let bytes = download_res
-            .bytes()
-            .await
-            .map_err(|e| self.network_error("Telegram file download failed", e))?;
+                let bytes = download_res
+                    .bytes()
+                    .await
+                    .map_err(|e| self.network_error("Telegram file download failed", e))?;
+
+                Ok((file_path, bytes))
+            },
+        )
+        .await?;
 
         expected_checksum
             .verify(&bytes)

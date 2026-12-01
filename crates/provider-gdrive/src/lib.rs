@@ -18,7 +18,7 @@ use uuid::Uuid;
 use virtualssd_integrity::ChunkChecksum;
 use virtualssd_manifest::DiskManifest;
 use virtualssd_provider_contract::{
-    CloudStorageProvider, ProviderError, StorageQuota, UploadResult,
+    resilience::RetryPolicy, CloudStorageProvider, ProviderError, StorageQuota, UploadResult,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -162,6 +162,22 @@ fn write_session_file(
     Ok(())
 }
 
+/// Parses a byte count that Google reports as a string.
+///
+/// The Drive API sends every 64-bit number as a decimal string, because JSON
+/// numbers cannot represent the full range exactly.
+fn parse_quota_bytes(raw: Option<&str>, field: &str) -> Result<u64, ProviderError> {
+    let Some(raw) = raw else {
+        // Google omits `usage` when nothing is stored.
+        return Ok(0);
+    };
+    raw.trim().parse::<u64>().map_err(|e| {
+        ProviderError::Internal(format!(
+            "Google Drive returned an invalid {field} value '{raw}': {e}"
+        ))
+    })
+}
+
 /// Describes a transport failure in terms the user can act on.
 ///
 /// `reqwest`'s own message hides the cause, which for a blocked or filtered
@@ -200,8 +216,8 @@ fn map_http_error(status: reqwest::StatusCode, body: String) -> ProviderError {
                 || lowered.contains("rate limit")
             {
                 // Google asks clients to retry with exponential backoff. The
-                // adapter has no background retry loop, so surface a retry
-                // interval and let the caller retry manually.
+                // adapters pass this through their retry policy, which waits
+                // before the next attempt instead of surfacing it immediately.
                 ProviderError::RateLimited {
                     retry_after_secs: 60,
                 }
@@ -444,24 +460,19 @@ impl GoogleDriveProvider {
     }
 
     /// Asks Google how many bytes of an interrupted session it already holds.
-    async fn probe_session(
-        &self,
-        token: &str,
-        session: &UploadSession,
-    ) -> Result<SessionProbe, ProviderError> {
+    async fn probe_session(&self, session: &UploadSession) -> Result<SessionProbe, ProviderError> {
+        let session_uri = session.session_uri.clone();
+        let total_bytes = session.total_bytes;
+
         let res = self
-            .client
-            .put(&session.session_uri)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(CONTENT_LENGTH, "0")
-            .header("Content-Range", format!("bytes */{}", session.total_bytes))
-            .send()
-            .await
-            .map_err(|e| {
-                ProviderError::Network(format!(
-                    "Could not query Google Drive upload session status: {e}"
-                ))
-            })?;
+            .send_authorized(|token| {
+                self.client
+                    .put(&session_uri)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(CONTENT_LENGTH, "0")
+                    .header("Content-Range", format!("bytes */{total_bytes}"))
+            })
+            .await?;
 
         let status = res.status();
         match status.as_u16() {
@@ -491,7 +502,6 @@ impl GoogleDriveProvider {
     /// usable session exists.
     async fn upload_chunk_via_session(
         &self,
-        token: &str,
         key: &str,
         chunk: &ChunkUpload<'_>,
         session: Option<UploadSession>,
@@ -504,7 +514,7 @@ impl GoogleDriveProvider {
         } = chunk;
 
         if let Some(existing) = session {
-            match self.probe_session(token, &existing).await {
+            match self.probe_session(&existing).await {
                 Ok(SessionProbe::Complete { object_id, version }) => {
                     self.drop_session(key).await;
                     return Ok(UploadResult {
@@ -518,9 +528,7 @@ impl GoogleDriveProvider {
                         "Resuming Google Drive chunk {chunk_index} for disk {disk_id} at byte {offset}/{}",
                         data.len()
                     );
-                    return self
-                        .send_remaining(token, key, &existing, offset, data)
-                        .await;
+                    return self.send_remaining(key, &existing, offset, data).await;
                 }
                 Ok(SessionProbe::Expired) => {
                     tracing::info!(
@@ -548,19 +556,21 @@ impl GoogleDriveProvider {
             }
         });
 
+        let metadata_body = metadata.to_string();
+        let content_length = data.len().to_string();
         let init_res = self
-            .client
-            .post(format!(
-                "{GDRIVE_UPLOAD_BASE}?uploadType=resumable&fields=id,version"
-            ))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(CONTENT_TYPE, "application/json; charset=UTF-8")
-            .header("X-Upload-Content-Type", "application/octet-stream")
-            .header("X-Upload-Content-Length", data.len().to_string())
-            .body(metadata.to_string())
-            .send()
-            .await
-            .map_err(|e| describe_transport_failure("Failed to start upload session", &e))?;
+            .send_authorized(|token| {
+                self.client
+                    .post(format!(
+                        "{GDRIVE_UPLOAD_BASE}?uploadType=resumable&fields=id,version"
+                    ))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+                    .header("X-Upload-Content-Type", "application/octet-stream")
+                    .header("X-Upload-Content-Length", content_length.clone())
+                    .body(metadata_body.clone())
+            })
+            .await?;
 
         let init_status = init_res.status();
         if !init_status.is_success() {
@@ -589,12 +599,11 @@ impl GoogleDriveProvider {
         self.store_session(key.to_string(), new_session.clone())
             .await;
 
-        self.send_remaining(token, key, &new_session, 0, data).await
+        self.send_remaining(key, &new_session, 0, data).await
     }
 
     async fn send_remaining(
         &self,
-        token: &str,
         key: &str,
         session: &UploadSession,
         offset: u64,
@@ -611,16 +620,19 @@ impl GoogleDriveProvider {
 
         let start = offset as usize;
         let content_range = format!("bytes {offset}-{}/{total}", total - 1);
+        let session_uri = session.session_uri.clone();
+        let payload = data[start..].to_vec();
+
         let res = self
-            .client
-            .put(&session.session_uri)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header("Content-Range", content_range)
-            .body(data[start..].to_vec())
-            .send()
-            .await
-            .map_err(|e| describe_transport_failure("Chunk upload failed", &e))?;
+            .send_authorized(|token| {
+                self.client
+                    .put(&session_uri)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header("Content-Range", content_range.clone())
+                    .body(payload.clone())
+            })
+            .await?;
 
         let status = res.status();
         if status.as_u16() == 404 || status.as_u16() == 410 {
@@ -687,6 +699,75 @@ impl GoogleDriveProvider {
 
         // Refresh token
         self.refresh_access_token().await
+    }
+
+    /// Discards the cached access token.
+    ///
+    /// Google access tokens last about an hour, but a token can also be
+    /// rejected early: the user revokes the grant, or Google invalidates it.
+    /// Dropping it forces the next request to refresh.
+    async fn invalidate_access_token(&self) {
+        let mut creds = self.credentials.write().await;
+        creds.access_token = None;
+        creds.token_expiry = None;
+    }
+
+    /// Sends an authorised request, refreshing the token and repeating the
+    /// request once if Google rejects the token.
+    ///
+    /// A 401 on a token that the application believes is valid means the
+    /// token was revoked or expired early. Refreshing and repeating is the
+    /// difference between a provider that reconnects by itself and one that
+    /// the user has to repair by hand.
+    async fn send_authorized(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let token = self.get_access_token().await?;
+
+        let response = build(&token)
+            .send()
+            .await
+            .map_err(|e| describe_transport_failure("Google Drive request failed", &e))?;
+
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+
+        // The token was rejected. Throw it away, get a new one, and try once
+        // more. If the second attempt is also rejected, the grant itself is
+        // gone and the caller must report that.
+        tracing::warn!(
+            "Google Drive rejected the access token; refreshing it and repeating the request"
+        );
+        self.invalidate_access_token().await;
+
+        let refreshed = self.get_access_token().await?;
+        build(&refreshed)
+            .send()
+            .await
+            .map_err(|e| describe_transport_failure("Google Drive request failed", &e))
+    }
+
+    /// Sends an authorised request and turns any non-success status into a
+    /// typed error.
+    ///
+    /// The retry helper can only repeat a failure it can see, so a 429 or a
+    /// 503 has to become an error before it leaves this function. Callers that
+    /// need to inspect a specific non-success status (a 308 from an upload
+    /// probe, or a 404 from an idempotent delete) use [`Self::send_authorized`]
+    /// directly instead.
+    async fn send_authorized_ok(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let response = self.send_authorized(build).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(map_http_error(status, body))
     }
 
     async fn refresh_access_token(&self) -> Result<String, ProviderError> {
@@ -756,20 +837,16 @@ impl CloudStorageProvider for GoogleDriveProvider {
     }
 
     async fn verify_connection(&self) -> Result<(), ProviderError> {
-        let token = self.get_access_token().await?;
-        let res = self
-            .client
-            .get(format!("{GDRIVE_API_BASE}/about?fields=user,storageQuota"))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
+        let policy = RetryPolicy::quick();
+        let response = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            self.send_authorized_ok(|token| {
+                self.client
+                    .get(format!("{GDRIVE_API_BASE}/about?fields=user,storageQuota"))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+            })
             .await
-            .map_err(|e| describe_transport_failure("Cannot reach Google Drive API", &e))?;
-
-        let status = res.status();
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(map_http_error(status, body));
-        }
+        })
+        .await?;
 
         // A 200 alone is not proof of a working credential: require the API to
         // actually identify the authenticated user.
@@ -778,7 +855,7 @@ impl CloudStorageProvider for GoogleDriveProvider {
             user: Option<serde_json::Value>,
         }
 
-        let about: AboutResponse = res.json().await.map_err(|e| {
+        let about: AboutResponse = response.json().await.map_err(|e| {
             ProviderError::Internal(format!(
                 "Google Drive returned an invalid about response: {e}"
             ))
@@ -794,69 +871,109 @@ impl CloudStorageProvider for GoogleDriveProvider {
     }
 
     async fn get_quota(&self) -> Result<StorageQuota, ProviderError> {
-        let token = self.get_access_token().await?;
-        let res = self
-            .client
-            .get(format!("{GDRIVE_API_BASE}/about?fields=storageQuota"))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
+        let policy = RetryPolicy::quick();
+        let response = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            self.send_authorized_ok(|token| {
+                self.client
+                    .get(format!("{GDRIVE_API_BASE}/about?fields=user,storageQuota"))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+            })
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
-
-        let status = res.status();
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(map_http_error(status, body));
-        }
+        })
+        .await?;
 
         #[derive(Deserialize)]
         struct AboutResponse {
             #[serde(rename = "storageQuota")]
-            storage_quota: DriveQuota,
+            storage_quota: Option<DriveQuota>,
         }
         #[derive(Deserialize)]
         struct DriveQuota {
             limit: Option<String>,
             usage: Option<String>,
+            #[serde(rename = "usageInDrive")]
+            usage_in_drive: Option<String>,
         }
 
-        let about: AboutResponse = res
-            .json()
-            .await
-            .map_err(|e| ProviderError::Internal(e.to_string()))?;
-
-        // Google omits `limit` for accounts with unlimited storage. Report that
-        // honestly instead of inventing a quota.
-        let limit = about.storage_quota.limit.as_deref().ok_or_else(|| {
-            ProviderError::Internal(
-                "Google Drive account does not report a storage limit (unlimited plan); quota unavailable"
-                    .into(),
-            )
-        })?;
-
-        let total: u64 = limit.parse().map_err(|e| {
+        let about: AboutResponse = response.json().await.map_err(|e| {
             ProviderError::Internal(format!(
-                "Google Drive returned an invalid quota '{limit}': {e}"
+                "Google Drive returned an invalid about response: {e}"
             ))
         })?;
 
-        let used: u64 = match about.storage_quota.usage.as_deref() {
-            Some(raw) => raw.parse().map_err(|e| {
-                ProviderError::Internal(format!(
-                    "Google Drive returned an invalid storage usage '{raw}': {e}"
-                ))
-            })?,
-            // Google omits `usage` when nothing is stored.
-            None => 0,
+        let Some(quota) = about.storage_quota else {
+            // The response carried no storageQuota object at all. This is what
+            // a scope that cannot read the quota looks like. Report it as
+            // "not reported" rather than as a failure: the provider works, the
+            // one thing missing is a limit.
+            tracing::info!(
+                "Google Drive did not return a storageQuota object; the account limit is unknown"
+            );
+            return Ok(StorageQuota::not_reported());
         };
 
-        let available = total.saturating_sub(used);
+        // Google omits `limit` for accounts with unlimited storage. That is a
+        // real answer, not a missing one, and it is different from a scope
+        // that cannot read the limit.
+        let Some(limit_raw) = quota.limit.as_deref() else {
+            let used = parse_quota_bytes(quota.usage.as_deref(), "usage")?;
+            tracing::info!(
+                "Google Drive reports no storage limit for this account (unlimited plan); \
+                 {used} bytes are in use"
+            );
+            return Ok(StorageQuota::unlimited(used));
+        };
 
-        Ok(StorageQuota {
-            total_bytes: total,
-            used_bytes: used,
-            available_bytes: available,
+        let total = parse_quota_bytes(Some(limit_raw), "limit")?;
+
+        // `usage` is the total across every Google service, which is what
+        // the limit applies to. `usageInDrive` counts only Drive, and it
+        // excludes the trash, so it understates the space that is really
+        // gone. Prefer `usage` for the number that decides whether a file
+        // still fits.
+        let used = parse_quota_bytes(quota.usage.as_deref(), "usage")?;
+        let used_in_drive = parse_quota_bytes(quota.usage_in_drive.as_deref(), "usageInDrive")?;
+
+        tracing::debug!(
+            "Google Drive quota: limit {total} bytes, usage {used} bytes, usage in Drive {used_in_drive} bytes"
+        );
+
+        Ok(StorageQuota::limited(total, used))
+    }
+
+    async fn get_account_identity(&self) -> Option<String> {
+        let policy = RetryPolicy::quick();
+        let response = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            self.send_authorized_ok(|token| {
+                self.client
+                    .get(format!("{GDRIVE_API_BASE}/about?fields=user"))
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+            })
+            .await
         })
+        .await
+        .ok()?;
+
+        #[derive(Deserialize)]
+        struct AboutResponse {
+            user: Option<DriveUser>,
+        }
+        #[derive(Deserialize)]
+        struct DriveUser {
+            #[serde(rename = "emailAddress")]
+            email_address: Option<String>,
+            #[serde(rename = "displayName")]
+            display_name: Option<String>,
+        }
+
+        let about: AboutResponse = response.json().await.ok()?;
+        let user = about.user?;
+        match (user.email_address, user.display_name) {
+            (Some(email), Some(name)) => Some(format!("{name} <{email}>")),
+            (Some(email), None) => Some(email),
+            (None, Some(name)) => Some(name),
+            (None, None) => None,
+        }
     }
 
     async fn upload_chunk(
@@ -872,35 +989,41 @@ impl CloudStorageProvider for GoogleDriveProvider {
             ));
         }
 
-        let token = self.get_access_token().await?;
-        let key = session_key(disk_id, chunk_index);
-        let existing = self
-            .cached_session(&key, &checksum.hex_digest, data.len() as u64)
-            .await;
+        // The whole upload is repeated when it fails for a transient reason.
+        // Each attempt re-acquires the access token and re-probes the
+        // resumable session, so a retry continues from the bytes Google
+        // already holds rather than starting over.
+        let policy = RetryPolicy::transfer();
+        virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            let key = session_key(disk_id, chunk_index);
+            let existing = self
+                .cached_session(&key, &checksum.hex_digest, data.len() as u64)
+                .await;
 
-        // A cached session that no longer matches this chunk's checksum or size
-        // is useless; drop it before opening a new one.
-        if existing.is_none() {
-            let stale = {
-                let sessions = self.upload_sessions.read().await;
-                sessions.contains_key(&key)
-            };
-            if stale {
-                self.drop_session(&key).await;
+            // A cached session that no longer matches this chunk's checksum or size
+            // is useless; drop it before opening a new one.
+            if existing.is_none() {
+                let stale = {
+                    let sessions = self.upload_sessions.read().await;
+                    sessions.contains_key(&key)
+                };
+                if stale {
+                    self.drop_session(&key).await;
+                }
             }
-        }
 
-        self.upload_chunk_via_session(
-            &token,
-            &key,
-            &ChunkUpload {
-                disk_id,
-                chunk_index,
-                data,
-                checksum,
-            },
-            existing,
-        )
+            self.upload_chunk_via_session(
+                &key,
+                &ChunkUpload {
+                    disk_id,
+                    chunk_index,
+                    data,
+                    checksum,
+                },
+                existing,
+            )
+            .await
+        })
         .await
     }
 
@@ -911,7 +1034,6 @@ impl CloudStorageProvider for GoogleDriveProvider {
         remote_object_id: &str,
         expected_checksum: &ChunkChecksum,
     ) -> Result<Vec<u8>, ProviderError> {
-        let token = self.get_access_token().await?;
         let mut url = reqwest::Url::parse(&format!("{GDRIVE_API_BASE}/files/{remote_object_id}"))
             .map_err(|e| {
             ProviderError::Internal(format!(
@@ -920,24 +1042,24 @@ impl CloudStorageProvider for GoogleDriveProvider {
         })?;
         url.query_pairs_mut().append_pair("alt", "media");
 
-        let res = self
-            .client
-            .get(url)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
-
-        let status = res.status();
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(map_http_error(status, body));
-        }
-
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let policy = RetryPolicy::transfer();
+        let bytes = virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            // The body read is inside the retry, so a connection that drops
+            // halfway through a chunk is repeated rather than failing the
+            // transfer.
+            let response = self
+                .send_authorized_ok(|token| {
+                    self.client
+                        .get(url.clone())
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                })
+                .await?;
+            response
+                .bytes()
+                .await
+                .map_err(|e| describe_transport_failure("Failed to read the chunk", &e))
+        })
+        .await?;
 
         // Cryptographic integrity verification
         expected_checksum
@@ -953,7 +1075,6 @@ impl CloudStorageProvider for GoogleDriveProvider {
         _chunk_index: u64,
         remote_object_id: &str,
     ) -> Result<(), ProviderError> {
-        let token = self.get_access_token().await?;
         let mut url = reqwest::Url::parse(&format!("{GDRIVE_API_BASE}/files/{remote_object_id}"))
             .map_err(|e| {
             ProviderError::Internal(format!(
@@ -962,22 +1083,26 @@ impl CloudStorageProvider for GoogleDriveProvider {
         })?;
         url.query_pairs_mut().append_pair("fields", "id");
 
-        let res = self
-            .client
-            .delete(url)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let policy = RetryPolicy::quick();
+        virtualssd_provider_contract::resilience::retry(&policy, |_attempt| async {
+            let response = self
+                .send_authorized(|token| {
+                    self.client
+                        .delete(url.clone())
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                })
+                .await?;
 
-        let status = res.status();
-        // Deletion is idempotent: a 404 means the object is already gone.
-        if status.is_success() || status.as_u16() == 404 {
-            return Ok(());
-        }
+            let status = response.status();
+            // Deletion is idempotent: a 404 means the object is already gone.
+            if status.is_success() || status.as_u16() == 404 {
+                return Ok(());
+            }
 
-        let body = res.text().await.unwrap_or_default();
-        Err(map_http_error(status, body))
+            let body = response.text().await.unwrap_or_default();
+            Err(map_http_error(status, body))
+        })
+        .await
     }
 
     async fn publish_manifest(&self, manifest: &DiskManifest) -> Result<(), ProviderError> {
@@ -1262,6 +1387,7 @@ impl CloudStorageProvider for GoogleDriveProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use virtualssd_provider_contract::QuotaLimit;
 
     fn sample_session() -> UploadSession {
         UploadSession {
@@ -1329,6 +1455,55 @@ mod tests {
 
         let incomplete = map_http_error(reqwest::StatusCode::PERMANENT_REDIRECT, String::new());
         assert!(matches!(incomplete, ProviderError::Internal(_)));
+    }
+
+    #[test]
+    fn a_quota_value_is_parsed_as_a_decimal_string() {
+        // Google sends every 64-bit number as a string, because JSON numbers
+        // cannot represent the whole range exactly.
+        assert_eq!(
+            parse_quota_bytes(Some("16106127360"), "limit").unwrap(),
+            16_106_127_360
+        );
+        assert_eq!(parse_quota_bytes(Some("0"), "usage").unwrap(), 0);
+        // A missing usage means nothing is stored.
+        assert_eq!(parse_quota_bytes(None, "usage").unwrap(), 0);
+        // Anything that is not a number is an error, not a silent zero.
+        assert!(parse_quota_bytes(Some("lots"), "limit").is_err());
+        assert!(parse_quota_bytes(Some("-1"), "limit").is_err());
+    }
+
+    #[test]
+    fn a_limited_quota_reports_the_space_that_is_left() {
+        let quota = StorageQuota::limited(1_000, 250);
+        assert_eq!(quota.total_bytes, 1_000);
+        assert_eq!(quota.used_bytes, 250);
+        assert_eq!(quota.available_bytes, 750);
+        assert!(quota.has_enforceable_limit());
+    }
+
+    #[test]
+    fn an_unlimited_quota_is_not_enforceable_but_still_reports_the_usage() {
+        let quota = StorageQuota::unlimited(512);
+        assert_eq!(quota.used_bytes, 512);
+        assert!(!quota.has_enforceable_limit());
+        assert_eq!(quota.limit, QuotaLimit::Unlimited);
+    }
+
+    #[test]
+    fn a_quota_that_was_not_reported_is_not_enforceable() {
+        let quota = StorageQuota::not_reported();
+        assert!(!quota.has_enforceable_limit());
+        assert_eq!(quota.limit, QuotaLimit::NotReported);
+        assert_eq!(quota.total_bytes, 0);
+    }
+
+    #[test]
+    fn a_full_account_reports_no_free_space_rather_than_wrapping_around() {
+        // The used figure can exceed the limit when the account is over its
+        // quota, and the subtraction must not wrap around.
+        let quota = StorageQuota::limited(100, 150);
+        assert_eq!(quota.available_bytes, 0);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tauri::Manager;
 use uuid::Uuid;
 use virtualssd_block_map::DEFAULT_CHUNK_SIZE;
 use virtualssd_manifest::{DiskManifest, ProviderType};
-use virtualssd_provider_contract::CloudStorageProvider;
+use virtualssd_provider_contract::{CloudStorageProvider, QuotaLimit, StorageQuota};
 use virtualssd_provider_gdrive::{GoogleDriveCredentials, GoogleDriveProvider};
 use virtualssd_provider_telegram::{TelegramConfig, TelegramProvider};
 use virtualssd_storage_core::windows_vhd;
@@ -33,6 +33,11 @@ use engine_log::EngineLogEntry;
 
 mod tray;
 
+mod provider_health;
+use provider_health::ProviderHealth;
+
+mod provider_watchdog;
+
 // -- Provider Registry Types --------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -50,6 +55,87 @@ pub struct ProviderRecord {
     pub error_message: Option<String>,
     pub total_quota_bytes: u64,
     pub used_quota_bytes: u64,
+    /// The number of bytes that can still be written to the account.
+    ///
+    /// This is zero when the provider reports no limit, which is different
+    /// from zero free space. [`quota_limit`] says which of the two it is.
+    pub available_quota_bytes: u64,
+    /// The capacity that may still be committed to new disks on this
+    /// provider, once every existing disk is allowed for.
+    ///
+    /// For an account with a limit, this is the limit minus the space used
+    /// outside this application, minus the full capacity of the disks already
+    /// on it. It is the figure the Create Disk dialog caps the capacity at,
+    /// so the dialog and the backend always agree.
+    pub available_for_new_disk_bytes: u64,
+    /// What the provider reported about the account's limit.
+    pub quota_limit: QuotaLimit,
+    /// The account the provider is connected as, when it can report one.
+    pub account_identity: Option<String>,
+    /// When the connection was last checked, as a Unix timestamp.
+    pub last_verified_at: Option<i64>,
+}
+
+impl ProviderRecord {
+    /// Applies a fresh health reading to the record.
+    ///
+    /// The quota is only written when the provider reported one. A provider
+    /// that is offline, or that cannot report a quota, keeps the previous
+    /// figure rather than being reset to zero, which would look like a full
+    /// account.
+    ///
+    /// `committed_capacity` is the total capacity of the disks that already
+    /// live on this provider, and `remote_bytes` is how much of the account
+    /// those disks currently hold. Both are used to work out how much can
+    /// still be promised to a new disk.
+    fn apply_health(
+        &mut self,
+        health: &ProviderHealth,
+        committed_capacity: u64,
+        remote_bytes: u64,
+    ) {
+        self.connected = health.connected;
+        self.error_message = health.error_message.clone();
+        self.last_verified_at = Some(chrono::Utc::now().timestamp());
+
+        if let Some(quota) = &health.quota {
+            self.total_quota_bytes = quota.total_bytes;
+            self.used_quota_bytes = quota.used_bytes;
+            self.available_quota_bytes = quota.available_bytes;
+            self.quota_limit = quota.limit;
+            self.available_for_new_disk_bytes =
+                provider_health::reservable_bytes(quota, committed_capacity, remote_bytes);
+        } else if !health.connected {
+            self.quota_limit = QuotaLimit::NotReported;
+            self.total_quota_bytes = 0;
+            self.used_quota_bytes = 0;
+            self.available_quota_bytes = 0;
+            self.available_for_new_disk_bytes = 0;
+        }
+
+        if health.account_identity.is_some() {
+            self.account_identity = health.account_identity.clone();
+        }
+    }
+
+    /// Recomputes how much capacity can still be promised to a new disk.
+    ///
+    /// The quota fields are left untouched; only the reservable figure is
+    /// recalculated, because that is the one that changes when a disk is
+    /// created or deleted without the account's storage changing.
+    fn refresh_reservable(&mut self, footprint: &DiskFootprint) {
+        let quota = StorageQuota {
+            total_bytes: self.total_quota_bytes,
+            used_bytes: self.used_quota_bytes,
+            available_bytes: self.available_quota_bytes,
+            limit: self.quota_limit,
+        };
+        self.available_for_new_disk_bytes = provider_health::reservable_bytes(
+            &quota,
+            footprint.committed_capacity,
+            footprint.remote_bytes,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -370,6 +456,11 @@ fn restore_providers(
                     ),
                     total_quota_bytes: 0,
                     used_quota_bytes: 0,
+                    available_quota_bytes: 0,
+                    available_for_new_disk_bytes: 0,
+                    quota_limit: QuotaLimit::NotReported,
+                    account_identity: None,
+                    last_verified_at: None,
                 });
             }
             Err(e) => {
@@ -386,6 +477,11 @@ fn restore_providers(
                     error_message: Some(format!("Credentials could not be restored: {e}")),
                     total_quota_bytes: 0,
                     used_quota_bytes: 0,
+                    available_quota_bytes: 0,
+                    available_for_new_disk_bytes: 0,
+                    quota_limit: QuotaLimit::NotReported,
+                    account_identity: None,
+                    last_verified_at: None,
                 });
             }
         }
@@ -407,6 +503,58 @@ pub struct AppState {
     mount_lock: tokio::sync::Mutex<()>,
     /// Serializes provider-index/credential writes across IPC commands.
     persist_lock: tokio::sync::Mutex<()>,
+}
+
+/// What the disks on one provider already take up.
+pub struct DiskFootprint {
+    /// The full capacity of every disk on the provider. This is what the
+    /// account has been promised, whether or not the disk is full yet.
+    pub committed_capacity: u64,
+    /// The bytes the disks actually hold on the provider right now, read from
+    /// their manifests. Used to avoid counting those bytes twice when working
+    /// out how much of the account's usage belongs to something else.
+    pub remote_bytes: u64,
+    /// How many disks the provider has.
+    pub disk_count: usize,
+}
+
+/// Measures the disks that live on one provider.
+pub fn disk_footprint(state: &AppState, provider_id: &str) -> DiskFootprint {
+    let disk_map = state.disk_provider_map.read();
+    let disks = state.disks.read();
+
+    let mut footprint = DiskFootprint {
+        committed_capacity: 0,
+        remote_bytes: 0,
+        disk_count: 0,
+    };
+
+    for (disk_id, mapped_provider) in disk_map.iter() {
+        if mapped_provider != provider_id {
+            continue;
+        }
+        let Some(engine) = disks.get(disk_id) else {
+            continue;
+        };
+
+        let manifest = engine.manifest_snapshot();
+        footprint.disk_count += 1;
+        footprint.committed_capacity += manifest.geometry.total_capacity_bytes;
+        footprint.remote_bytes += manifest
+            .chunks
+            .values()
+            .filter(|chunk| chunk.remote_object_id.is_some())
+            .map(|chunk| chunk.length as u64)
+            .sum::<u64>();
+        footprint.remote_bytes += manifest
+            .vhdx_chunks
+            .values()
+            .filter(|chunk| chunk.remote_object_id.is_some())
+            .map(|chunk| chunk.length as u64)
+            .sum::<u64>();
+    }
+
+    footprint
 }
 
 #[derive(Serialize)]
@@ -577,26 +725,18 @@ async fn add_google_drive_provider(
         GoogleDriveProvider::new(creds)
             .with_state_dir(gdrive_state_dir(&state.data_dir, &provider_id)),
     );
-    let (connected, error_message, total_quota, used_quota) =
-        match provider.verify_connection().await {
-            Ok(_) => {
-                let (total, used) = match provider.get_quota().await {
-                    Ok(q) => (q.total_bytes, q.used_bytes),
-                    Err(e) => {
-                        tracing::warn!("Google Drive connected but quota is unavailable: {e}");
-                        (0u64, 0u64)
-                    }
-                };
-                (true, None, total, used)
-            }
-            Err(e) => {
-                tracing::error!(
-                    target: "virtualssd_desktop::providers",
-                    "Google Drive verification failed: {e}"
-                );
-                return Err(format!("Google Drive verification failed: {e}"));
-            }
-        };
+    let health = provider_health::check(&provider).await;
+    if !health.connected {
+        let message = health
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "the provider did not answer".to_string());
+        tracing::error!(
+            target: "virtualssd_desktop::providers",
+            "Google Drive verification failed: {message}"
+        );
+        return Err(format!("Google Drive verification failed: {message}"));
+    }
 
     // Store the refresh token with DPAPI only after the credential proved it
     // works. A persistence failure is reported instead of pretending the
@@ -617,15 +757,21 @@ async fn add_google_drive_provider(
         })?;
     }
 
-    let record = ProviderRecord {
+    let mut record = ProviderRecord {
         id: provider_id.clone(),
         kind: ProviderKind::GoogleDrive,
         display_name,
-        connected,
-        error_message,
-        total_quota_bytes: total_quota,
-        used_quota_bytes: used_quota,
+        connected: true,
+        error_message: None,
+        total_quota_bytes: 0,
+        used_quota_bytes: 0,
+        available_quota_bytes: 0,
+        available_for_new_disk_bytes: 0,
+        quota_limit: QuotaLimit::NotReported,
+        account_identity: None,
+        last_verified_at: None,
     };
+    record.apply_health(&health, 0, 0);
     state
         .live_providers
         .write()
@@ -633,11 +779,19 @@ async fn add_google_drive_provider(
     state.provider_records.write().push(record.clone());
     tracing::info!(
         target: "virtualssd_desktop::providers",
-        "Google Drive provider '{}' connected ({}); quota reported: {} of {} bytes",
+        "Google Drive provider '{}' connected ({}); account: {}; quota: {}",
         record.display_name,
         short_id(&record.id),
-        record.used_quota_bytes,
-        record.total_quota_bytes
+        record.account_identity.as_deref().unwrap_or("not reported"),
+        match record.quota_limit {
+            QuotaLimit::Limited(bytes) => format!(
+                "{} of {} bytes used",
+                record.used_quota_bytes,
+                bytes
+            ),
+            QuotaLimit::Unlimited => "unlimited".to_string(),
+            QuotaLimit::NotReported => "not reported by Google".to_string(),
+        }
     );
     Ok(record)
 }
@@ -668,16 +822,18 @@ async fn add_telegram_provider(
     };
     let provider =
         Arc::new(TelegramProvider::new(config).map_err(|e| format!("Telegram init failed: {e}"))?);
-    let (connected, error_message) = match provider.verify_connection().await {
-        Ok(_) => (true, None),
-        Err(e) => {
-            tracing::error!(
-                target: "virtualssd_desktop::providers",
-                "Telegram verification failed: {e}"
-            );
-            return Err(format!("Telegram verification failed: {e}"));
-        }
-    };
+    let health = provider_health::check(&provider).await;
+    if !health.connected {
+        let message = health
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "the provider did not answer".to_string());
+        tracing::error!(
+            target: "virtualssd_desktop::providers",
+            "Telegram verification failed: {message}"
+        );
+        return Err(format!("Telegram verification failed: {message}"));
+    }
 
     {
         let _guard = state.persist_lock.lock().await;
@@ -695,16 +851,22 @@ async fn add_telegram_provider(
         })?;
     }
 
-    let record = ProviderRecord {
+    let mut record = ProviderRecord {
         id: provider_id.clone(),
         kind: ProviderKind::Telegram,
         display_name,
-        connected,
-        error_message,
+        connected: true,
+        error_message: None,
         // The Telegram Bot API does not expose account storage quota.
         total_quota_bytes: 0,
         used_quota_bytes: 0,
+        available_quota_bytes: 0,
+        available_for_new_disk_bytes: 0,
+        quota_limit: QuotaLimit::NotReported,
+        account_identity: None,
+        last_verified_at: None,
     };
+    record.apply_health(&health, 0, 0);
     state
         .live_providers
         .write()
@@ -721,12 +883,71 @@ async fn add_telegram_provider(
 
 #[tauri::command]
 fn list_providers(state: tauri::State<Arc<AppState>>) -> Vec<ProviderRecord> {
-    let disk_map = state.disk_provider_map.read();
+    let provider_ids: Vec<String> = state
+        .provider_records
+        .read()
+        .iter()
+        .map(|record| record.id.clone())
+        .collect();
+
+    // Measure the disks first, then update the records. The two locks are
+    // never held at the same time, so no other command can be caught between
+    // them.
+    let footprints: Vec<(String, DiskFootprint)> = provider_ids
+        .iter()
+        .map(|id| (id.clone(), disk_footprint(&state, id)))
+        .collect();
+
     let mut records = state.provider_records.write();
-    for r in records.iter_mut() {
-        let _ = disk_map.values().filter(|pid| **pid == r.id).count();
+    for record in records.iter_mut() {
+        if let Some((_, footprint)) = footprints.iter().find(|(id, _)| id == &record.id) {
+            record.refresh_reservable(footprint);
+        }
     }
     records.clone()
+}
+
+/// Re-reads the quota of every provider and returns the updated records.
+///
+/// The quota is what decides the largest disk that can be created, so it has
+/// to be current. Reading it on demand means the Create Disk dialog always
+/// works from the real figure rather than from a stale one.
+#[tauri::command]
+async fn refresh_provider_quotas(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ProviderRecord>, String> {
+    let providers: Vec<(String, Arc<dyn CloudStorageProvider>)> = {
+        let live = state.live_providers.read();
+        live.iter()
+            .map(|(id, provider)| (id.clone(), provider.clone()))
+            .collect()
+    };
+
+    for (provider_id, provider) in providers {
+        let quota = match provider.get_quota().await {
+            Ok(quota) => quota,
+            Err(e) => {
+                tracing::warn!(
+                    target: "virtualssd_desktop::providers",
+                    "Could not refresh the quota for provider {}: {e}",
+                    short_id(&provider_id)
+                );
+                continue;
+            }
+        };
+
+        let footprint = disk_footprint(&state, &provider_id);
+        let mut records = state.provider_records.write();
+        if let Some(record) = records.iter_mut().find(|r| r.id == provider_id) {
+            record.total_quota_bytes = quota.total_bytes;
+            record.used_quota_bytes = quota.used_bytes;
+            record.available_quota_bytes = quota.available_bytes;
+            record.quota_limit = quota.limit;
+            record.refresh_reservable(&footprint);
+        }
+    }
+
+    Ok(state.provider_records.read().clone())
 }
 
 /// Returns and clears the non-fatal problems a provider reported.
@@ -759,44 +980,42 @@ async fn verify_provider(
     };
     let provider = provider
         .ok_or_else(|| "Provider not found in session. Re-add it to reconnect.".to_string())?;
-    let (connected, error_message, total_quota, used_quota) =
-        match provider.verify_connection().await {
-            Ok(_) => {
-                let (total, used) = match provider.get_quota().await {
-                    Ok(q) => (q.total_bytes, q.used_bytes),
-                    Err(_) => (0u64, 0u64),
-                };
-                (true, None, total, used)
-            }
-            Err(e) => (false, Some(e.to_string()), 0u64, 0u64),
-        };
+
+    let health = provider_health::check(&provider).await;
+    let footprint = disk_footprint(&state, &provider_id);
+
     let mut records = state.provider_records.write();
     if let Some(record) = records.iter_mut().find(|r| r.id == provider_id) {
-        record.connected = connected;
-        record.error_message = error_message;
-        record.total_quota_bytes = total_quota;
-        record.used_quota_bytes = used_quota;
+        record.apply_health(
+            &health,
+            footprint.committed_capacity,
+            footprint.remote_bytes,
+        );
         let connected = record.connected;
         let display_name = record.display_name.clone();
         let error_message = record.error_message.clone();
-        let outcome = if connected {
+        if connected {
             tracing::info!(
                 target: "virtualssd_desktop::providers",
-                "Provider '{display_name}' verified as connected ({}); quota reported: {} of {} bytes",
+                "Provider '{display_name}' verified as connected ({}); account: {}; quota: {}",
                 short_id(&provider_id),
-                record.used_quota_bytes,
-                record.total_quota_bytes
+                record.account_identity.as_deref().unwrap_or("not reported"),
+                match record.quota_limit {
+                    QuotaLimit::Limited(bytes) => format!(
+                        "{} of {} bytes used",
+                        record.used_quota_bytes, bytes
+                    ),
+                    QuotaLimit::Unlimited => "unlimited".to_string(),
+                    QuotaLimit::NotReported => "not reported".to_string(),
+                }
             );
-            "connected"
         } else {
             tracing::warn!(
                 target: "virtualssd_desktop::providers",
                 "Provider '{display_name}' could not be verified: {}",
                 error_message.as_deref().unwrap_or("unknown error")
             );
-            "offline"
-        };
-        let _ = outcome;
+        }
         Ok(record.clone())
     } else {
         Err("Provider record not found".to_string())
@@ -1259,6 +1478,71 @@ async fn create_disk(
             "Capacity must not exceed {} GB",
             settings::CAPACITY_MAX_GB
         ));
+    }
+
+    // The disk may only be as large as the account can promise it.
+    //
+    // The quota is read live rather than taken from the last poll, because a
+    // value cached a minute ago may no longer be true. If the read fails, the
+    // last confirmed figure is used instead and the failure is logged: skipping
+    // enforcement entirely would let through a disk the account cannot hold.
+    // A provider that does not report a limit (Telegram) answers `NotReported`,
+    // so nothing is enforced there and no warning is produced.
+    let quota = match provider.get_quota().await {
+        Ok(quota) => Some(quota),
+        Err(e) => {
+            tracing::warn!(
+                target: "virtualssd_desktop::providers",
+                "Could not read the quota of provider {} before creating a disk; \
+                 falling back to the last confirmed figure: {e}",
+                short_id(&provider_account_id)
+            );
+            None
+        }
+    };
+    let quota = quota.or_else(|| {
+        let records = state.provider_records.read();
+        records
+            .iter()
+            .find(|r| r.id == provider_account_id)
+            .filter(|r| r.quota_limit != QuotaLimit::NotReported)
+            .map(|r| StorageQuota {
+                total_bytes: r.total_quota_bytes,
+                used_bytes: r.used_quota_bytes,
+                available_bytes: r.available_quota_bytes,
+                limit: r.quota_limit,
+            })
+    });
+    if let Some(quota) = &quota {
+        if quota.has_enforceable_limit() {
+            let footprint = disk_footprint(&state, &provider_account_id);
+            let available = provider_health::reservable_bytes(
+                quota,
+                footprint.committed_capacity,
+                footprint.remote_bytes,
+            );
+
+            if capacity_bytes > available {
+                let limit = provider_health::format_bytes(quota.total_bytes);
+                let used = provider_health::format_bytes(quota.used_bytes);
+                let free = provider_health::format_bytes(available);
+                let requested = provider_health::format_bytes(capacity_bytes);
+                let committed = if footprint.committed_capacity > 0 {
+                    format!(
+                        ", and {} across {} existing disk(s) is already reserved",
+                        provider_health::format_bytes(footprint.committed_capacity),
+                        footprint.disk_count
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "The disk was not created because it does not fit. \
+                     This account has a limit of {limit} and has used {used}, leaving {free} free{committed}. \
+                     The requested capacity is {requested}. Create a smaller disk, or free up space first."
+                ));
+            }
+        }
     }
 
     let settings = state.settings.read().clone();
@@ -2002,6 +2286,11 @@ fn main() {
                 "Tauri event stream attached; engine logs are streaming live"
             );
 
+            // Keep the providers connected on their own. The watchdog checks
+            // each one in the background, refreshes the quota, and recovers
+            // a provider whose token expired.
+            provider_watchdog::start(app.handle().clone());
+
             // Install the system tray icon using the same brand artwork as the
             // window and the installers. A failure here is reported, not
             // swallowed, because the tray is a real user-facing feature.
@@ -2042,6 +2331,7 @@ fn main() {
             add_telegram_provider,
             list_providers,
             verify_provider,
+            refresh_provider_quotas,
             take_provider_warnings,
             remove_provider,
             list_disks,

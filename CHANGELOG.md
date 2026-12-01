@@ -48,6 +48,27 @@ identifiable — for example `1.0.0+42`.
 - Windows resource metadata: CompanyName `Chaudary Global`, LegalCopyright
   `Copyright (c) 2026 Ahmad Abdullah Chaudary, Chaudary Global`.
 - `CHANGELOG.md` and a release-notes template for GitHub releases.
+- **Live account quota, enforced when a disk is created.** Google Drive's
+  `about.get` is read on add, on every verification, and on a 60-second
+  refresh, so the account limit is the real one for that account and changes
+  dynamically. The Create Disk dialog caps the capacity at what the account
+  can still take, and the backend refuses anything larger with a message that
+  names the limit, the usage, and what is left. Accounts with no limit are
+  reported as **Unlimited**; providers that expose no quota say so instead of
+  showing zero.
+- **Background provider watchdog.** Every provider is re-checked on a
+  60-second interval. A connection that dropped while the machine slept, a
+  token Google invalidated early, or a quota that changed are all picked up
+  without the user pressing anything, and the window is updated through a
+  `provider-status` event.
+- **"Ultra robust" provider connections.** Both adapters share one retry
+  policy: transient network failures and rate limits are retried with
+  exponential backoff, while authentication, quota, and integrity failures
+  fail immediately. A Google access token rejected with 401 is refreshed and
+  the request repeated once, including in the middle of a resumable upload.
+  Telegram `FloodWait` reuses the server's own `retry_after`. The Google Drive
+  quota and account identity are read in the same request as the connection
+  check, so the UI shows which account is connected.
 
 ### Performance
 - **Concurrent chunk transfers.** The VHDX mirror now uses a bounded
@@ -100,6 +121,14 @@ identifiable — for example `1.0.0+42`.
   whenever the provider list changed, and the application polls the backend, so
   the volume name and any error message were wiped every few seconds. The
   form is now reset when the dialog opens, not on every refresh.
+- **A failed disk creation is no longer reported as a success.** The create
+  handler swallowed the error, so the dialog could close and the upload flow
+  could continue after the backend had refused. The error is now re-thrown and
+  shown in the dialog.
+- **Unlimited and unknown quotas are no longer conflated.** Both used to be
+  stored as zero bytes, so the UI could only say "not reported". A missing
+  `storageQuota.limit` (an unlimited plan) is now **Unlimited**, a missing
+  quota object is **Not reported**, and only a known limit is enforced.
 - The Diagnostics page previously showed hardcoded startup lines and a fake
   "manual refresh" entry; both are removed.
 

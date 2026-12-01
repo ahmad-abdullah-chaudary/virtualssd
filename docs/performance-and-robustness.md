@@ -215,12 +215,21 @@ random sample of remote chunks and reports drift.
 
 ### 4.4 No space accounting before an upload
 
-The engine checks that the remote manifest is coherent, but it does not check
-whether the provider actually has room. Telegram's 50 MB per-document limit
-and a Drive quota both surface only as a failure mid-transfer.
+**What is enforced:** when a disk is created, the requested capacity must fit
+the provider's real free space. Google Drive's `about.get` is read live, the
+full capacity of the disks already on the account is reserved, and the
+Create Disk dialog caps the capacity at the same figure the backend enforces.
+An account whose limit is unknown is not capped, because there is nothing
+honest to cap it at.
 
-**Still to do (feasible):** pre-flight a quota check and report the
-requirement before starting.
+**What is still missing:** no check runs before each mirror. A disk that was
+created when the account had room can still hit the limit as it fills, and
+Telegram's 50 MB per-document limit still surfaces only as a failure on the
+chunk that exceeds it. Both failures are classified (`QuotaExceeded`, an
+explicit size error) rather than reported as a generic network problem.
+
+**Still to do (feasible):** pre-flight the bytes the next mirror will add and
+report the requirement before starting.
 
 ### 4.5 Every mirror re-reads the whole VHDX
 
@@ -266,7 +275,7 @@ The rule the implementation follows, and should keep following:
 |---|---|---|---|---|
 | 1 | Background auto-mirror on a timer, using the VSS path | `apps/desktop/src-tauri/src/main.rs` | High | Low |
 | 2 | Cross-process disk lock | `crates/storage-core/src/lib.rs` | Medium | Low |
-| 3 | Remote space pre-flight and quota report | `crates/storage-core/src/lib.rs` | Low | Low |
+| 3 | Pre-flight remote space before each mirror (disk creation already enforces the account limit) | `crates/storage-core/src/lib.rs` | Low | Low |
 | 4 | VHDX Block Allocation Table to skip unallocated regions | new module | High | High |
 | 5 | Last-known-good manifest generation | `crates/manifest/src/lib.rs` | Low | Low |
 | 6 | Periodic remote integrity scrub | `crates/storage-core/src/lib.rs` | Low | Low |

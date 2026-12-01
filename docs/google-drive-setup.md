@@ -144,10 +144,19 @@ the provider row and read the message.
 
 ### The Drive quota shows "not reported by Google"
 
-`drive.file` does not grant access to the account storage quota, so the Drive
-API does not return it. The application reports that honestly rather than
-inventing a number. To see the real quota, repeat the flow with the broader
-scope `https://www.googleapis.com/auth/drive`.
+The Drive API returns the account's storage quota as part of `about.get` only
+when the granted scope and the account type allow it. When it is not returned,
+the application says so rather than inventing a number, and disk creation is
+not capped because there is no real limit to cap it at.
+
+If you want the quota to be readable, repeat the token flow with the broader
+scope `https://www.googleapis.com/auth/drive` (or `drive.readonly`). Both are
+restricted scopes, so an app used by other people needs Google verification
+for them; a personal OAuth client in testing mode does not.
+
+Google also omits `storageQuota.limit` for accounts with unlimited storage,
+such as some Workspace plans. That is a real answer, and the application shows
+**Unlimited** rather than treating it as a missing value.
 
 ### "Cannot reach Google Drive API"
 

@@ -17,7 +17,8 @@ This document describes what the current adapters actually do. It intentionally 
 | **Chunk Size** | 4 MiB | 4 MiB |
 | **Resumable Uploads** | Yes (`uploadType=resumable`), sessions persisted for 6 days | No per-chunk resumable protocol; checksum dedupe avoids duplicate uploads |
 | **Rate Limits** | HTTP 429 mapped to `RateLimited` | HTTP 429 uses Telegram `parameters.retry_after` when present |
-| **Quota API** | `about?fields=storageQuota` | No Bot API quota endpoint || **Unlimited / Missing Quota** | Stored as `0`; UI says “Not reported by Google” | Stored as `0`; UI says “Not exposed by Bot API” |
+| **Quota API** | `about?fields=user,storageQuota` | No Bot API quota endpoint |
+| **Unlimited / Missing Quota** | `limit` absent → **Unlimited**; whole object absent → **Not reported by Google** | **Not exposed by Bot API**; no cap is invented |
 | **Metadata** | File name + `appProperties` | Message caption + SQLite mapping table |
 | **Deletion** | Drive file delete endpoint | `deleteMessage` plus local mapping removal |
 | **Manifest Discovery** | Query by `manifest_<disk-id>.json` | Pinned catalog document, with legacy pinned per-disk manifest fallback |
@@ -128,9 +129,32 @@ This document describes what the current adapters actually do. It intentionally 
 
 ### Quota
 
-The Telegram Bot API does not expose account storage quota. `get_quota` returns an
-explicit error; the desktop maps that to `0` bytes and the UI displays
-“Not exposed by Bot API”. No quota value is invented.
+`get_quota` reports the account's storage limit in one of three forms:
+
+- **Limited** — the provider returned a concrete byte limit. The desktop
+  enforces it when a disk is created, and the Create Disk dialog caps the
+  capacity at the figure the backend will accept.
+- **Unlimited** — the provider stated that the account has no limit (Google
+  omits `storageQuota.limit` on unlimited plans). Nothing is enforced.
+- **Not reported** — the provider does not expose a limit, or the granted
+  scope cannot read it. Nothing is enforced and the UI says so; it never
+  substitutes zero free space for an unknown limit.
+
+Google Drive reads the quota from `about.get` with
+`fields=user,storageQuota`. The response number is a decimal string because a
+64-bit byte count cannot round-trip exactly through a JSON number. `usage` is
+preferred over `usageInDrive`: the limit applies to all Google services, and
+`usageInDrive` excludes the trash.
+
+The desktop reserves the full capacity of the disks already on the account,
+not just the bytes uploaded so far, so a plan cannot be over-committed by
+creating several thin-provisioned disks at once. Bytes the application has
+already stored are removed from the account's used figure before that
+reservation is applied, so they are never counted twice.
+
+The Telegram Bot API does not expose account storage quota. `get_quota` returns
+**Not reported**; the UI displays “Not exposed by Bot API”. No quota value is
+invented and no cap is applied.
 
 ---
 

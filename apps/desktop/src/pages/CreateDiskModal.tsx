@@ -37,6 +37,59 @@ const CAPACITY_PRESETS = [
   { label: '1 TB',   value: 1024 },
 ];
 
+const BYTES_PER_GB = 1024 * 1024 * 1024;
+
+/**
+ * The capacity that may still be committed to a new disk on this provider.
+ *
+ * `null` means the account has no limit, or the provider does not report
+ * one. In both cases nothing is enforced, because refusing a disk that would
+ * fit would be worse than allowing one that might not.
+ *
+ * The backend reserves the full capacity of every existing disk on the
+ * provider, so this figure is the one it enforces. Using anything else here
+ * would let the dialog offer a capacity the backend then refuses.
+ */
+function freeSpaceFor(provider: ProviderRecord | undefined): number | null {
+  if (!provider) return null;
+  if (provider.quota_limit === 'Unlimited') return null;
+  if (provider.quota_limit === 'NotReported') return null;
+  return provider.available_for_new_disk_bytes;
+}
+
+/** A human-readable description of what the account can hold. */
+function describeCapacity(provider: ProviderRecord | undefined): string {
+  if (!provider) return '';
+  if (provider.quota_limit === 'Unlimited') {
+    return `${provider.display_name} reports no storage limit, so any capacity is allowed.`;
+  }
+  if (provider.quota_limit === 'NotReported') {
+    return provider.kind === 'GoogleDrive'
+      ? 'Google Drive did not report a storage limit for this token, so any capacity is allowed.'
+      : 'The Telegram Bot API exposes no account storage quota, so any capacity is allowed.';
+  }
+  const free = formatCapacity(provider.available_quota_bytes);
+  const total = formatCapacity(provider.total_quota_bytes);
+  const used = formatCapacity(provider.used_quota_bytes);
+  const reservable = formatCapacity(provider.available_for_new_disk_bytes);
+  if (provider.available_for_new_disk_bytes < provider.available_quota_bytes) {
+    return (
+      `${provider.display_name} has ${free} free of ${total} (${used} used). ` +
+      `Existing disks on this account already reserve part of that, leaving ${reservable} for a new disk.`
+    );
+  }
+  return `${provider.display_name} has ${free} free of ${total} (${used} used).`;
+}
+
+/** Formats a byte count as a capacity in GB or TB. */
+function formatCapacity(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 GB';
+  const gb = bytes / BYTES_PER_GB;
+  if (gb >= 1024) return `${(gb / 1024).toFixed(2)} TB`;
+  if (gb >= 100) return `${Math.round(gb)} GB`;
+  return `${gb.toFixed(1)} GB`;
+}
+
 export const CreateDiskModal: React.FC<CreateDiskModalProps> = ({
   isOpen,
   onClose,
@@ -85,7 +138,19 @@ export const CreateDiskModal: React.FC<CreateDiskModalProps> = ({
   if (!isOpen) return null;
 
   const selectedProvider = providers.find((p) => p.id === selectedProviderId);
-  const canSubmit = name.trim().length > 0 && selectedProvider != null && selectedProvider.connected && !creating;
+  const freeSpace = freeSpaceFor(selectedProvider);
+  const maxCapacityGb = freeSpace === null ? null : Math.floor(freeSpace / BYTES_PER_GB);
+
+  // A capacity above the free space cannot be mirrored, so it is refused here
+  // rather than after the user has filled the disk.
+  const exceedsQuota = maxCapacityGb !== null && capacityGb > maxCapacityGb;
+
+  const canSubmit =
+    name.trim().length > 0 &&
+    selectedProvider != null &&
+    selectedProvider.connected &&
+    !creating &&
+    !exceedsQuota;
 
   const handleCreate = async () => {
     if (!canSubmit) return;
@@ -216,25 +281,32 @@ export const CreateDiskModal: React.FC<CreateDiskModalProps> = ({
           <div className="flex flex-col gap-1.5">
             <label className="text-xs font-bold text-zinc-800">Volume Capacity (GB)</label>
             <div className="grid grid-cols-5 gap-2">
-              {CAPACITY_PRESETS.map((p) => (
-                <button
-                  key={p.value}
-                  type="button"
-                  onClick={() => setCapacityGb(p.value)}
-                  className={`py-2 rounded-xl text-xs font-bold transition-all ${
-                    capacityGb === p.value
-                      ? 'bg-[#18191d] text-white shadow-xs'
-                      : 'bg-[#f4f5f8] text-zinc-600 hover:text-black hover:bg-zinc-200'
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
+              {CAPACITY_PRESETS.map((p) => {
+                // A preset that the account cannot hold is shown, but it
+                // cannot be chosen.
+                const tooLarge = maxCapacityGb !== null && p.value > maxCapacityGb;
+                return (
+                  <button
+                    key={p.value}
+                    type="button"
+                    onClick={() => setCapacityGb(p.value)}
+                    disabled={tooLarge}
+                    title={tooLarge ? `Only ${formatCapacity(freeSpace ?? 0)} is free on this account` : undefined}
+                    className={`py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-35 disabled:cursor-not-allowed ${
+                      capacityGb === p.value
+                        ? 'bg-[#18191d] text-white shadow-xs'
+                        : 'bg-[#f4f5f8] text-zinc-600 hover:text-black hover:bg-zinc-200'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
             </div>
             <input
               type="number"
               min={1}
-              max={65536}
+              max={maxCapacityGb ?? 65536}
               value={capacityGb}
               onChange={(e) => {
                 const next = Number(e.target.value);
@@ -242,6 +314,20 @@ export const CreateDiskModal: React.FC<CreateDiskModalProps> = ({
               }}
               className="mt-1 w-full bg-[#f4f5f8] border border-black/[0.05] rounded-2xl px-4 py-2.5 text-xs text-zinc-900 focus:outline-none focus:ring-2 focus:ring-black/10 font-medium"
             />
+            {selectedProvider && (
+              <p className="text-[10px] text-zinc-500 leading-relaxed">
+                {describeCapacity(selectedProvider)}
+              </p>
+            )}
+            {exceedsQuota && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[10px] flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 mt-px" />
+                <span>
+                  This account has {formatCapacity(freeSpace ?? 0)} free, which is less than the
+                  requested {capacityGb} GB. The disk cannot be created until it fits.
+                </span>
+              </div>
+            )}
             <span className="text-[10px] text-zinc-400 mt-0.5">
               The default comes from Settings. A dynamic local VHDX of this virtual size is
               created when the disk is first mounted.

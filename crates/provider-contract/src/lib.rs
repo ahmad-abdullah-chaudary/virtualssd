@@ -9,6 +9,7 @@ use uuid::Uuid;
 use virtualssd_integrity::ChunkChecksum;
 use virtualssd_manifest::DiskManifest;
 
+pub mod resilience;
 pub mod transport;
 
 #[derive(Debug, Error)]
@@ -40,6 +41,71 @@ pub struct StorageQuota {
     pub total_bytes: u64,
     pub used_bytes: u64,
     pub available_bytes: u64,
+    /// What the provider was able to tell us about the account's limit.
+    ///
+    /// This matters because the three cases lead to different behaviour, and
+    /// treating them the same would either invent a limit that does not exist
+    /// or refuse a capacity that would fit:
+    ///
+    /// - `Limited` — the provider reported a concrete byte limit. The
+    ///   application enforces it.
+    /// - `Unlimited` — the provider stated that the account has no limit.
+    ///   Nothing is enforced, because nothing needs to be.
+    /// - `NotReported` — the provider does not expose a limit at all, or the
+    ///   granted scope is too narrow to read one. The application cannot
+    ///   enforce anything and says so rather than guessing.
+    pub limit: QuotaLimit,
+}
+
+/// How much storage a provider account is allowed to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuotaLimit {
+    /// The provider reported a hard limit in bytes.
+    Limited(u64),
+    /// The account has no limit.
+    Unlimited,
+    /// No limit could be determined.
+    NotReported,
+}
+
+impl StorageQuota {
+    /// Builds a quota with a known limit.
+    pub fn limited(total_bytes: u64, used_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            used_bytes,
+            available_bytes: total_bytes.saturating_sub(used_bytes),
+            limit: QuotaLimit::Limited(total_bytes),
+        }
+    }
+
+    /// Builds a quota for an account with no limit.
+    ///
+    /// The used figure is still known, so it is reported; the available
+    /// figure is unknown because there is nothing to subtract from.
+    pub fn unlimited(used_bytes: u64) -> Self {
+        Self {
+            total_bytes: 0,
+            used_bytes,
+            available_bytes: 0,
+            limit: QuotaLimit::Unlimited,
+        }
+    }
+
+    /// Builds a quota for a provider that does not report one.
+    pub fn not_reported() -> Self {
+        Self {
+            total_bytes: 0,
+            used_bytes: 0,
+            available_bytes: 0,
+            limit: QuotaLimit::NotReported,
+        }
+    }
+
+    /// True when a hard limit is known and can be enforced.
+    pub fn has_enforceable_limit(&self) -> bool {
+        matches!(self.limit, QuotaLimit::Limited(_))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +125,13 @@ pub trait CloudStorageProvider: Send + Sync {
 
     /// Fetches current cloud account storage quota
     async fn get_quota(&self) -> Result<StorageQuota, ProviderError>;
+
+    /// Reports the account that the provider is connected as, when it can
+    /// tell. This is what the user compares against the account they meant to
+    /// authorise, so a provider that cannot report one says so.
+    async fn get_account_identity(&self) -> Option<String> {
+        None
+    }
 
     /// Uploads a single chunk with cryptographic checksum verification
     async fn upload_chunk(
