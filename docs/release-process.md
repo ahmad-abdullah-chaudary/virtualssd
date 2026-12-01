@@ -134,6 +134,11 @@ download history. Verify the signature before publishing:
 Get-AuthenticodeSignature .\dist\VirtualSSD.exe | Format-List *
 ```
 
+A self-signed signature reports `UnknownError` until its certificate is
+trusted, so check `SignerCertificate.Subject` as well as `Status`. The subject
+must read `CN=Ahmad Abdullah Chaudary, O=Chaudary Global, C=PK`; `NotSigned`
+means the signing step did not run.
+
 ### Version metadata
 
 The build number changes with every build and is written into the Windows

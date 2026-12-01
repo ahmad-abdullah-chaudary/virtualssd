@@ -230,8 +230,10 @@ Three honest caveats:
   corruption.
 - **Recovery keys are never logged.** The Diagnostics page records that a key
   was exported or imported, never its value.
-- **The application is Authenticode-signed**, so Windows shows a real
-  publisher instead of "unknown publisher".
+- **The application is Authenticode-signed**, so the publisher name is
+  recorded in the binary. Until the signing certificate is trusted on the
+  machine, Windows still says "unknown publisher"; the
+  [code-signing](#code-signing) section explains how to check and trust it.
 - **VirtualSSD has no servers.** There is no account, no telemetry endpoint,
   and no phone-home. Your data goes to your provider and nowhere else.
 
@@ -370,8 +372,8 @@ produces the same version, and every committed change produces a new one.
 ### Code signing
 
 Release binaries are Authenticode-signed (SHA-256, RFC 3161 timestamped) so
-Windows reports a real publisher. `scripts\build.ps1` resolves the
-certificate in this order:
+the publisher is recorded in the executable and both installers.
+`scripts\build.ps1` resolves the certificate in this order:
 
 1. `VIRTUALSSD_CERT_THUMBPRINT` — a certificate in `Cert:\CurrentUser\My`.
 2. `VIRTUALSSD_CERT_SUBJECT` — a substring of the certificate subject.
@@ -389,6 +391,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\create-dev-certificate.ps1
 > machines that trust it, but it does **not** clear the SmartScreen warning
 > for the public. That needs a certificate issued by a trusted CA — DigiCert,
 > Sectigo, or GlobalSign — plus real download history.
+
+`Get-AuthenticodeSignature` reports `UnknownError` while a self-signed
+certificate is untrusted. That status means the chain did not reach a trusted
+root; it does not mean the file is unsigned. An unsigned file has the status
+`NotSigned` and no signer certificate at all. For a signed release, the signer
+subject is `CN=Ahmad Abdullah Chaudary, O=Chaudary Global, C=PK`. Installing
+that certificate in `Cert:\CurrentUser\Root` makes the status `Valid`.
 
 ## Troubleshooting
 

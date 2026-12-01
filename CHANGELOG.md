@@ -125,6 +125,12 @@ identifiable — for example `1.0.0+42`.
   handler swallowed the error, so the dialog could close and the upload flow
   could continue after the backend had refused. The error is now re-thrown and
   shown in the dialog.
+- **The release verification instructions are accurate for a self-signed
+  certificate.** They used to tell users that `Status` would read `Valid`.
+  Windows actually reports `UnknownError` until the certificate is trusted,
+  which is not the same as an unsigned file (`NotSigned`). The instructions
+  now check the signer subject as well, and explain how to trust the
+  certificate.
 - **Unlimited and unknown quotas are no longer conflated.** Both used to be
   stored as zero bytes, so the UI could only say "not reported". A missing
   `storageQuota.limit` (an unlimited plan) is now **Unlimited**, a missing

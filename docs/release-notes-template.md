@@ -10,21 +10,30 @@
 |---|---|
 | `VirtualSSD-setup.exe` | NSIS installer. Runs the setup wizard, registers the Start Menu shortcut and the uninstaller. |
 | `VirtualSSD.msi` | MSI installer for managed and enterprise deployment. |
-| `VirtualSSD.exe` | The standalone, portable executable. No installation required. |
+| `VirtualSSD-portable.zip` | Portable bundle with no installation at all: `VirtualSSD.exe` and `WebView2Loader.dll`. |
+| `VirtualSSD.exe` | The bare executable. It needs `WebView2Loader.dll` next to it; use the portable zip unless you already have the DLL. |
 
-All three artifacts carry the same Authenticode signature and the same
-version resource (`{{VERSION}}`).
+The executable and both installers carry the same Authenticode signature and
+the same version resource (`{{VERSION}}`). The portable archive is not itself
+signable; the executable inside it is signed.
 
 ## Verification
 
-Before installing, confirm the signature:
+Before installing, confirm who signed the file:
 
 ```powershell
-Get-AuthenticodeSignature .\VirtualSSD-setup.exe | Format-List Status, SignerCertificate
+$sig = Get-AuthenticodeSignature .\VirtualSSD-setup.exe
+$sig.Status
+$sig.SignerCertificate.Subject
 ```
 
-`Status` should read `Valid`. The `SignerCertificate` subject is
-`CN=Ahmad Abdullah Chaudary, O=Chaudary Global, C=PK`.
+The signer subject is
+`CN=Ahmad Abdullah Chaudary, O=Chaudary Global, C=PK`. This release is signed
+with the project's self-signed certificate, so `Status` reads `UnknownError`
+until that certificate is trusted on your machine: the chain does not reach a
+trusted root. That is not the same as an unsigned file, which reports
+`NotSigned` and has no signer certificate. Import the certificate into
+`Cert:\CurrentUser\Root` to make the status `Valid`.
 
 > **SmartScreen note.** If Windows SmartScreen shows "Windows protected your PC",
 > click **More info** → **Run anyway**. That warning is reputation-based: it
