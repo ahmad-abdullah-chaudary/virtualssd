@@ -141,9 +141,11 @@ means the signing step did not run.
 
 ### Version metadata
 
-The build number changes with every build and is written into the Windows
-`FILEVERSION`/`PRODUCTVERSION` resource, the `FileVersion`/`ProductVersion`
-strings, the installer filename, the sidebar footer, and the release tag.
+The build number changes with every build and is written into the executable's
+Windows `FILEVERSION`/`PRODUCTVERSION` resource, its `FileVersion`/`ProductVersion`
+strings, the sidebar footer, `VERSION.txt`, and the release tag. The MSI and
+NSIS formats accept only a three-part version, so the installers report
+`1.0.0`; the release tag identifies the build they belong to.
 `CompanyName` is `Chaudary Global` and `LegalCopyright` is
 `Copyright (c) 2026 Ahmad Abdullah Chaudary, Chaudary Global`.
 

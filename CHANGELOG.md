@@ -41,8 +41,9 @@ identifiable — for example `1.0.0+42`.
   **Quit VirtualSSD**. Closing the main window hides the app to the tray
   instead of terminating it.
 - Per-build versioning. The build number changes with every build and is
-  written into the Windows version resource, the installer filename, the
-  application footer, and the release tag.
+  written into the executable's Windows version resource, the application
+  footer, `VERSION.txt`, and the release tag. The installers keep the
+  three-part `1.0.0` that the MSI and NSIS formats accept.
 - Authenticode code signing for the executable and both installers, with an
   RFC 3161 timestamp and SHA-256 digests.
 - Windows resource metadata: CompanyName `Chaudary Global`, LegalCopyright

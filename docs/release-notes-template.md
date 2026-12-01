@@ -13,9 +13,11 @@
 | `VirtualSSD-portable.zip` | Portable bundle with no installation at all: `VirtualSSD.exe` and `WebView2Loader.dll`. |
 | `VirtualSSD.exe` | The bare executable. It needs `WebView2Loader.dll` next to it; use the portable zip unless you already have the DLL. |
 
-The executable and both installers carry the same Authenticode signature and
-the same version resource (`{{VERSION}}`). The portable archive is not itself
-signable; the executable inside it is signed.
+The executable and both installers carry the same Authenticode signature. The
+executable's file and product version is `{{VERSION}}`. The MSI and NSIS
+formats accept only a three-part version, so the installers report `1.0.0`;
+the release tag `v{{VERSION}}` identifies the build. The portable archive is
+not itself signable; the executable inside it is signed.
 
 ## Verification
 
@@ -44,8 +46,9 @@ trusted root. That is not the same as an unsigned file, which reports
 
 The marketing version is `1.0.0`. The build number appended to it (`{{VERSION}}`)
 changes with every build and identifies the exact commit the binary was built
-from. The same number appears in the Windows file properties, the installer
-filename, and the application's sidebar footer.
+from. The same number appears in the executable's Windows file properties, the
+application's sidebar footer, `VERSION.txt`, and the release tag. The
+installers report the three-part `1.0.0` that their formats accept.
 
 ## What is in this release
 

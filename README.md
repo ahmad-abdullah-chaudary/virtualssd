@@ -360,11 +360,15 @@ Every build gets a unique version. The marketing version is `1.0.0` and the
 build number is appended as semver build metadata (`1.0.0+N`), where `N` is
 the number of commits on the branch being built. The same number appears in:
 
-- the Windows `FILEVERSION`/`PRODUCTVERSION` resource,
-- the `FileVersion`/`ProductVersion` strings in Windows Explorer,
-- the installer filename,
+- the executable's Windows `FILEVERSION`/`PRODUCTVERSION` resource,
+- its `FileVersion`/`ProductVersion` strings in Windows Explorer,
 - the application footer in the sidebar,
-- the release tag (`v1.0.0+N`).
+- `dist\VERSION.txt` and the release tag (`v1.0.0+N`).
+
+The MSI and NSIS installer formats accept only a three-part version, so the
+installers report `1.0.0`; the release tag identifies the build they belong
+to. The fixed download names (`VirtualSSD-setup.exe`, `VirtualSSD.msi`) are
+what the install instructions refer to.
 
 Because the build number is the commit count, a given source tree always
 produces the same version, and every committed change produces a new one.
