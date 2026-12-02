@@ -16,9 +16,11 @@ identifiable — for example `1.0.0+42`.
   walks through creating a Google Cloud project, enabling the Drive API,
   configuring the OAuth consent screen, and creating a Desktop app OAuth
   client. `scripts/get-google-drive-token.ps1` then performs the PKCE consent
-  flow in the browser and prints the client id and refresh token to paste into
-  **Cloud Providers**. The script writes nothing to disk and stores no secret.
-  The Cloud Providers page now points at both.
+  flow in the browser and prints the refresh token to paste into **Cloud
+  Providers**. The script waits for Enter before closing, prints the real token
+  exchange error when one occurs, and can copy the token to the clipboard. It
+  writes nothing to disk. The Cloud Providers page now accepts an optional
+  client secret for client types that require one.
 - **Volume Shadow Copy mirroring.** A mounted disk can now be mirrored
   without being unmounted. *Mirror While Mounted* takes a volume shadow copy
   of the volume that holds the VHDX, flushes the guest file system into the
@@ -96,6 +98,20 @@ identifiable — for example `1.0.0+42`.
   assuming `./target`, which this workspace redirects to `C:\cargo-build`.
 
 ### Fixed
+- **The Google Drive token helper no longer loses the refresh token when its
+  window closes.** A window opened by double-clicking closed as soon as the
+  script ended, so the token, or the reason the token exchange failed, could
+  disappear unread. The script now waits for Enter before closing, reports the
+  real token-exchange error, retries with the client secret when Google asks
+  for one, and can copy the token to the clipboard. It also distinguishes the
+  browser's "Authorisation received" page from a successful token exchange.
+- **The Google Drive adapter no longer sends a PKCE verifier on refresh.** A
+  refresh grant accepts `client_id`, `client_secret`, `grant_type`, and
+  `refresh_token`; a `code_verifier` belongs to the authorization-code
+  exchange, which the setup script performs. The stale verifier was generated
+  for a different flow and could make an otherwise valid refresh token fail.
+  The unused verifier and challenge fields were removed from the credential
+  shape; credentials saved by an older build still load.
 - A provider connection failure now says what actually happened. The message
   used to be `Network connection failure: ... error sending request for url`,
   which hid the cause. It now distinguishes a blocked or filtered

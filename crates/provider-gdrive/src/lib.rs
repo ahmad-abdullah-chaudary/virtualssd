@@ -1,14 +1,14 @@
 //! Google Drive REST API v3 Provider Adapter for VirtualSSD.
 //!
-//! Implements OAuth 2.0 PKCE, folder hierarchies, resumable chunk uploads,
-//! BLAKE3/SHA-256 verification, and exponential backoff retry policies.
+//! Implements folder hierarchies, resumable chunk uploads, BLAKE3/SHA-256
+//! verification, and exponential backoff retry policies. The OAuth consent
+//! flow and its PKCE exchange are performed by the setup script; this adapter
+//! redeems the refresh token that flow produces.
 
 use async_trait::async_trait;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -244,8 +244,6 @@ pub struct GoogleDriveCredentials {
     pub refresh_token: String,
     pub access_token: Option<String>,
     pub token_expiry: Option<i64>,
-    pub code_verifier: Option<String>,
-    pub code_challenge: Option<String>,
 }
 
 impl std::fmt::Debug for GoogleDriveCredentials {
@@ -262,14 +260,6 @@ impl std::fmt::Debug for GoogleDriveCredentials {
                 &self.access_token.as_ref().map(|_| "<redacted>"),
             )
             .field("token_expiry", &self.token_expiry)
-            .field(
-                "code_verifier",
-                &self.code_verifier.as_ref().map(|_| "<redacted>"),
-            )
-            .field(
-                "code_challenge",
-                &self.code_challenge.as_ref().map(|_| "<redacted>"),
-            )
             .finish()
     }
 }
@@ -667,24 +657,6 @@ impl GoogleDriveProvider {
         *self.root_folder_id.write().await = folder_id;
     }
 
-    /// Generate PKCE code verifier and challenge per RFC 7636.
-    /// The verifier is a random 32-byte base64url string; the challenge is
-    /// SHA-256 of the verifier, also base64url-encoded without padding.
-    pub fn generate_pkce() -> (String, String) {
-        // 32 random bytes -> 48 base64url characters (no padding)
-        let mut cs = [0u8; 32];
-        getrandom::getrandom(&mut cs).expect("PKCE: failed to get random bytes");
-        let verifier = URL_SAFE_NO_PAD.encode(cs);
-
-        // code_challenge = Base64URL SHA-256(verifier) without padding
-        let mut hasher = Sha256::new();
-        hasher.update(verifier.as_bytes());
-        let result = hasher.finalize();
-        let challenge = URL_SAFE_NO_PAD.encode(result);
-
-        (verifier, challenge)
-    }
-
     async fn get_access_token(&self) -> Result<String, ProviderError> {
         let creds = self.credentials.read().await;
         if let Some(token) = &creds.access_token {
@@ -775,7 +747,6 @@ impl GoogleDriveProvider {
         let client_id = creds.client_id.clone();
         let client_secret = creds.client_secret.clone();
         let refresh_token = creds.refresh_token.clone();
-        let code_verifier = creds.code_verifier.clone();
 
         drop(creds);
 
@@ -791,10 +762,11 @@ impl GoogleDriveProvider {
             params.push(("client_secret", secret));
         }
 
-        // Include code_verifier if PKCE was used (stored in credentials)
-        if let Some(ref verifier) = code_verifier {
-            params.push(("code_verifier", verifier.as_str()));
-        }
+        // A refresh grant takes only the four parameters above. In particular
+        // it does not take a code_verifier: PKCE proves possession of the
+        // verifier during the authorization-code exchange, which happens in
+        // the setup script, not here. Sending a verifier generated for some
+        // other flow makes Google reject an otherwise valid refresh token.
 
         let res = self
             .client

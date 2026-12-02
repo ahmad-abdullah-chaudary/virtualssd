@@ -206,8 +206,6 @@ struct PersistedGDriveSecret {
     client_id: String,
     client_secret: Option<String>,
     refresh_token: String,
-    code_verifier: Option<String>,
-    code_challenge: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize)]
@@ -374,8 +372,6 @@ fn build_google_provider(
         client_id,
         client_secret,
         refresh_token,
-        code_verifier,
-        code_challenge,
     } = secret;
 
     let credentials = GoogleDriveCredentials {
@@ -385,8 +381,6 @@ fn build_google_provider(
         // Access tokens are short-lived; the refresh token restores access.
         access_token: None,
         token_expiry: None,
-        code_verifier,
-        code_challenge,
     };
 
     Ok(Arc::new(
@@ -695,31 +689,36 @@ fn validate_import_manifest(manifest: &DiskManifest) -> Result<(), String> {
 async fn add_google_drive_provider(
     state: tauri::State<'_, Arc<AppState>>,
     client_id: String,
+    client_secret: Option<String>,
     refresh_token: String,
     display_name: String,
 ) -> Result<ProviderRecord, String> {
     let provider_id = Uuid::new_v4().to_string();
-    // Generate PKCE values for the auth flow
-    let (code_verifier, code_challenge) = GoogleDriveProvider::generate_pkce();
 
-    // Build the durable payload before the input strings are moved into the
-    // live provider. Nothing is persisted until verification succeeds.
+    // The client secret is optional for a Desktop app OAuth client and
+    // required by some other client types. An empty string from the form means
+    // "not supplied", not "a secret that happens to be empty".
+    let client_secret = client_secret
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    // The refresh token was obtained by the setup script, which performed the
+    // PKCE authorization-code exchange. This application only redeems the
+    // resulting refresh token, so it has no verifier or challenge of its own
+    // to store. Credentials saved by an older build still load, because serde
+    // ignores the fields that shape used to carry.
     let persisted_secret = PersistedGDriveSecret {
         client_id: client_id.clone(),
-        client_secret: None,
+        client_secret: client_secret.clone(),
         refresh_token: refresh_token.clone(),
-        code_verifier: Some(code_verifier.clone()),
-        code_challenge: Some(code_challenge.clone()),
     };
 
     let creds = GoogleDriveCredentials {
         client_id,
-        client_secret: None,
+        client_secret,
         refresh_token,
         access_token: None,
         token_expiry: None,
-        code_verifier: Some(code_verifier),
-        code_challenge: Some(code_challenge),
     };
     let provider = Arc::new(
         GoogleDriveProvider::new(creds)

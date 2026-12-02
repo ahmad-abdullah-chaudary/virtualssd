@@ -143,7 +143,7 @@ async function callTauri<T>(cmd: string, args?: Record<string, unknown>): Promis
   }
 
   if (cmd === 'add_google_drive_provider') {
-    const { clientId, refreshToken, displayName } = args as { clientId: string; refreshToken: string; displayName: string };
+    const { clientId, refreshToken, displayName } = args as { clientId: string; clientSecret?: string | null; refreshToken: string; displayName: string };
     const record: ProviderRecord = {
       id: crypto.randomUUID(),
       kind: 'GoogleDrive',
@@ -721,9 +721,9 @@ export const App: React.FC = () => {
   };
 
   // ── Provider actions ──────────────────────────────────────────────────────
-  const handleAddGoogleDriveProvider = async (clientId: string, refreshToken: string, displayName: string) => {
+  const handleAddGoogleDriveProvider = async (clientId: string, clientSecret: string | null, refreshToken: string, displayName: string) => {
     try {
-      const record = await callTauri<ProviderRecord>('add_google_drive_provider', { clientId, refreshToken, displayName });
+      const record = await callTauri<ProviderRecord>('add_google_drive_provider', { clientId, clientSecret, refreshToken, displayName });
       setNotification({
         text: record.connected
           ? `Google Drive '${record.display_name}' connected successfully.`

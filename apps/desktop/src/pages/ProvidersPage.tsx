@@ -21,7 +21,7 @@ import {
 interface ProvidersPageProps {
   disks: DiskTelemetry[];
   providers: ProviderRecord[];
-  onAddGoogleDrive: (clientId: string, refreshToken: string, displayName: string) => Promise<void>;
+  onAddGoogleDrive: (clientId: string, clientSecret: string | null, refreshToken: string, displayName: string) => Promise<void>;
   onAddTelegram: (botToken: string, storageChatId: number, displayName: string) => Promise<void>;
   onVerify: (providerId: string) => Promise<ProviderRecord>;
   onRemove: (providerId: string) => Promise<void>;
@@ -105,6 +105,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
   // Google Drive form state
   const [gdriveDisplayName, setGdriveDisplayName] = useState('Personal Google Drive');
   const [gdriveClientId, setGdriveClientId] = useState('');
+  const [gdriveClientSecret, setGdriveClientSecret] = useState('');
   const [gdriveRefreshToken, setGdriveRefreshToken] = useState('');
 
   // Telegram form state
@@ -163,9 +164,16 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
     setFormError(null);
     setIsSubmitting(true);
     try {
-      await onAddGoogleDrive(gdriveClientId.trim(), gdriveRefreshToken.trim(), gdriveDisplayName.trim() || 'Google Drive');
+      const clientSecret = gdriveClientSecret.trim();
+      await onAddGoogleDrive(
+        gdriveClientId.trim(),
+        clientSecret || null,
+        gdriveRefreshToken.trim(),
+        gdriveDisplayName.trim() || 'Google Drive',
+      );
       setActiveForm('none');
       setGdriveClientId('');
+      setGdriveClientSecret('');
       setGdriveRefreshToken('');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
@@ -253,7 +261,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
           <div className="flex items-center justify-between pb-3 border-b border-black/[0.04]">
             <div className="flex items-center gap-2.5">
               <GDriveIcon />
-              <h3 className="text-base font-bold text-[#18191d]">Connect Google Drive (OAuth2 PKCE)</h3>
+              <h3 className="text-base font-bold text-[#18191d]">Connect Google Drive (OAuth 2.0)</h3>
             </div>
             <button
               type="button"
@@ -271,7 +279,7 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-bold text-zinc-800">Display Name</label>
               <input
@@ -295,6 +303,19 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
             </div>
 
             <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-bold text-zinc-800">
+                Client Secret <span className="font-normal text-zinc-400">(optional)</span>
+              </label>
+              <input
+                type="password"
+                placeholder="Leave blank for a Desktop app client"
+                value={gdriveClientSecret}
+                onChange={(e) => setGdriveClientSecret(e.target.value)}
+                className="bg-[#f4f5f8] border border-black/[0.05] rounded-xl px-3.5 py-2 text-xs text-zinc-900 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-black/10 font-mono"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
               <label className="text-xs font-bold text-zinc-800">OAuth2 Refresh Token</label>
               <input
                 type="password"
@@ -313,7 +334,8 @@ export const ProvidersPage: React.FC<ProvidersPageProps> = ({
               <br />
               Run{' '}
               <code className="text-zinc-600 font-mono">scripts\get-google-drive-token.ps1</code> to
-              obtain a client id and refresh token. The full guide is in{' '}
+              obtain a refresh token. The helper script now waits for Enter, so the token stays on
+              screen. The full guide is in{' '}
               <code className="text-zinc-600 font-mono">docs\google-drive-setup.md</code>.
             </p>
             <button
