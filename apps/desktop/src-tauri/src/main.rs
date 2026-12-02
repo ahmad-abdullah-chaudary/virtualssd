@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
 use virtualssd_block_map::DEFAULT_CHUNK_SIZE;
 use virtualssd_manifest::{DiskManifest, ProviderType};
@@ -1645,9 +1645,29 @@ fn parse_requested_drive_letter(value: Option<String>) -> Result<Option<char>, S
     Ok(Some(letter))
 }
 
+const DISK_STATUS_EVENT: &str = "disk-status";
+
+/// Pushes the current disk telemetry to the window. Mounting is a long,
+/// multi-stage operation and the dashboard's telemetry poll is intentionally
+/// infrequent, so each transition is also delivered as an event.
+fn publish_disk_status(app: &tauri::AppHandle, engine: &VirtualDiskEngine) {
+    if let Err(e) = app.emit(DISK_STATUS_EVENT, engine.telemetry()) {
+        tracing::warn!(
+            target: "virtualssd_desktop::windows-vhd",
+            "Could not publish the disk status: {e}"
+        );
+    }
+}
+
+fn set_disk_status(app: &tauri::AppHandle, engine: &VirtualDiskEngine, status: DiskStatus) {
+    engine.set_status(status);
+    publish_disk_status(app, engine);
+}
+
 #[tauri::command]
 async fn mount_disk(
     state: tauri::State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
     disk_id: String,
     drive_letter: Option<String>,
 ) -> Result<DiskTelemetry, String> {
@@ -1660,8 +1680,15 @@ async fn mount_disk(
             .ok_or_else(|| "Disk not found".to_string())?
     };
 
-    if engine.telemetry().status == DiskStatus::Online {
-        return Err("Disk is already mounted. Unmount it before mounting again.".to_string());
+    let status = engine.telemetry().status;
+    if matches!(
+        status,
+        DiskStatus::Online | DiskStatus::Mounting | DiskStatus::Formatting | DiskStatus::Unmounting
+    ) {
+        return Err(
+            "Disk is already mounted or changing state. Wait for the current operation to finish."
+                .to_string(),
+        );
     }
     if !windows_vhd::is_elevated() {
         return Err(
@@ -1687,15 +1714,26 @@ async fn mount_disk(
         return Err("Disk is already mounted. Unmount it before mounting again.".to_string());
     }
 
+    // Publish the state before the work starts. The dashboard may poll only
+    // once every ten seconds, so the transition is also pushed as an event.
+    engine.set_status(DiskStatus::Mounting);
+    engine.set_drive_letter(None);
+    engine.set_physical_drive_path(None);
+    engine.set_last_error(None);
+    publish_disk_status(&app, &engine);
+    tracing::info!(
+        target: "virtualssd_desktop::windows-vhd",
+        "Disk {id} is mounting; the volume will appear as drive {letter}:"
+    );
+
     // If the local VHDX is missing but the manifest has a remote snapshot,
     // restore it before touching Windows. Creating a blank VHDX here would
     // silently discard the user's data.
     if !engine.vhdx_path().exists() {
         let has_snapshot = engine.manifest_snapshot().vhdx_file_size.is_some();
         if has_snapshot {
-            engine.set_status(DiskStatus::Recovering);
+            set_disk_status(&app, &engine, DiskStatus::Recovering);
             let restore = engine.restore_vhdx_from_remote().await;
-            engine.set_status(DiskStatus::Unmounted);
             match restore {
                 Ok(report) => {
                     tracing::info!(
@@ -1704,12 +1742,15 @@ async fn mount_disk(
                         report.downloaded_chunks,
                         report.file_size_bytes
                     );
+                    set_disk_status(&app, &engine, DiskStatus::Mounting);
                 }
                 Err(e) => {
                     let message = format!(
                         "The local VHDX is missing and could not be restored from the provider: {e}"
                     );
+                    engine.set_status(DiskStatus::Unmounted);
                     engine.set_last_error(Some(message.clone()));
+                    publish_disk_status(&app, &engine);
                     tracing::error!(
                         target: "virtualssd_desktop::storage-core",
                         "{message}"
@@ -1721,6 +1762,7 @@ async fn mount_disk(
     }
 
     let engine_for_task = engine.clone();
+    let app_for_task = app.clone();
     tokio::task::spawn_blocking(move || -> Result<DiskTelemetry, String> {
         let vhdx = engine_for_task.vhdx_path();
         if !vhdx.exists() {
@@ -1739,6 +1781,7 @@ async fn mount_disk(
                 engine_for_task.set_drive_letter(None);
                 engine_for_task.set_physical_drive_path(None);
                 engine_for_task.set_last_error(Some(e.clone()));
+                publish_disk_status(&app_for_task, &engine_for_task);
                 tracing::error!(
                     target: "virtualssd_desktop::windows-vhd",
                     "Windows could not attach the VHDX for disk {id}: {e}"
@@ -1748,12 +1791,19 @@ async fn mount_disk(
         };
 
         let disk_name = engine_for_task.telemetry().name;
+        set_disk_status(&app_for_task, &engine_for_task, DiskStatus::Formatting);
+        tracing::info!(
+            target: "virtualssd_desktop::windows-vhd",
+            "Disk {id} is attached as {}; preparing the NTFS volume and drive letter {letter}:",
+            attached.device_path
+        );
         match windows_vhd::format_volume(attached.disk_number, &disk_name, Some(letter)) {
             Ok(assigned) => {
                 engine_for_task.set_status(DiskStatus::Online);
                 engine_for_task.set_drive_letter(Some(format!("{assigned}:")));
                 engine_for_task.set_physical_drive_path(Some(attached.device_path.clone()));
                 engine_for_task.set_last_error(None);
+                publish_disk_status(&app_for_task, &engine_for_task);
                 tracing::info!(
                     target: "virtualssd_desktop::windows-vhd",
                     "Disk {id} attached and formatted as drive {assigned}:"
@@ -1766,6 +1816,7 @@ async fn mount_disk(
                 engine_for_task.set_drive_letter(None);
                 engine_for_task.set_physical_drive_path(None);
                 engine_for_task.set_last_error(Some(e.clone()));
+                publish_disk_status(&app_for_task, &engine_for_task);
                 tracing::error!(
                     target: "virtualssd_desktop::windows-vhd",
                     "Windows could not format the volume for disk {id}: {e}"
@@ -1781,6 +1832,7 @@ async fn mount_disk(
 #[tauri::command]
 async fn unmount_disk(
     state: tauri::State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
     disk_id: String,
 ) -> Result<DiskTelemetry, String> {
     let id = Uuid::parse_str(&disk_id).map_err(|e| e.to_string())?;
@@ -1795,11 +1847,21 @@ async fn unmount_disk(
     let _guard = state.mount_lock.lock().await;
     let vhdx = engine.vhdx_path();
 
+    let app_for_task = app.clone();
+    let engine_for_task = engine.clone();
     tokio::task::spawn_blocking(move || -> Result<DiskTelemetry, String> {
+        let engine = engine_for_task;
         let telemetry = engine.telemetry();
         if telemetry.status != DiskStatus::Online && telemetry.physical_drive_path.is_none() {
             return Ok(telemetry);
         }
+
+        let previous_status = telemetry.status;
+        set_disk_status(&app_for_task, &engine, DiskStatus::Unmounting);
+        tracing::info!(
+            target: "virtualssd_desktop::windows-vhd",
+            "Detaching disk {id}; the volume is being dismounted"
+        );
 
         match windows_vhd::detach_vhdx(&vhdx) {
             Ok(()) => {
@@ -1807,6 +1869,7 @@ async fn unmount_disk(
                 engine.set_drive_letter(None);
                 engine.set_physical_drive_path(None);
                 engine.set_last_error(None);
+                publish_disk_status(&app_for_task, &engine);
                 tracing::info!(
                     target: "virtualssd_desktop::windows-vhd",
                     "Detached disk {id} from the Windows Virtual Disk API"
@@ -1814,7 +1877,11 @@ async fn unmount_disk(
                 Ok(engine.telemetry())
             }
             Err(e) => {
+                // The attachment is still live; keep reporting the state the
+                // disk was in rather than claiming it was unmounted.
+                engine.set_status(previous_status);
                 engine.set_last_error(Some(e.clone()));
+                publish_disk_status(&app_for_task, &engine);
                 tracing::error!(
                     target: "virtualssd_desktop::windows-vhd",
                     "Windows could not detach disk {id}: {e}"

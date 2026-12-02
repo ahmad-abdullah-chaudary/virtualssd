@@ -7,7 +7,7 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tracing::{error, info};
@@ -555,6 +555,13 @@ fn run_powershell(script: &str, env: &[(&str, String)]) -> Result<String, String
     }
     command.creation_flags(CREATE_NO_WINDOW);
 
+    // The application has no console. Without pipes the child's stdout and
+    // stderr are inherited by a process that cannot display them, so a failed
+    // format step reported only "Windows volume preparation failed:" with no
+    // reason. Capture both streams so the real PowerShell error reaches the
+    // log and the user.
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
     let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to start PowerShell: {e}"))?;
@@ -570,14 +577,20 @@ fn run_powershell(script: &str, env: &[(&str, String)]) -> Result<String, String
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     error!("PowerShell failed: stdout={stdout} stderr={stderr}");
-                    return Err(format!(
-                        "Windows volume preparation failed: {}",
-                        if stderr.trim().is_empty() {
-                            stdout.trim()
-                        } else {
-                            stderr.trim()
-                        }
-                    ));
+                    let detail = if stderr.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        stderr.trim()
+                    };
+                    let detail = if detail.is_empty() {
+                        format!(
+                            "PowerShell exited with code {} and produced no output.",
+                            status.code().unwrap_or(-1)
+                        )
+                    } else {
+                        detail.to_string()
+                    };
+                    return Err(format!("Windows volume preparation failed: {detail}"));
                 }
                 return Ok(String::from_utf8_lossy(&output.stdout).to_string());
             }
@@ -650,7 +663,10 @@ function Wait-ForDisk([uint32]$number) {
 }
 
 $disk = Wait-ForDisk $diskNumber
-Set-Disk -Number $diskNumber -IsOffline $false -IsReadOnly $false -ErrorAction Stop
+# Set-Disk exposes offline and read-only in separate parameter sets; passing
+# both switches in one call fails with "Parameter set cannot be resolved".
+Set-Disk -Number $diskNumber -IsOffline $false -ErrorAction Stop
+Set-Disk -Number $diskNumber -IsReadOnly $false -ErrorAction Stop
 
 if ($disk.PartitionStyle -eq 'RAW') {
     Initialize-Disk -Number $diskNumber -PartitionStyle GPT -Confirm:$false -ErrorAction Stop | Out-Null
@@ -670,6 +686,12 @@ if ($null -eq $partition) {
 
 $currentLetter = ([string]$partition.DriveLetter).Trim()
 if ($currentLetter.Length -eq 0 -or ([int][char]$partition.DriveLetter) -eq 0) {
+    Set-Partition -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber -NewDriveLetter $desiredLetter -ErrorAction Stop
+    $partition = Get-Partition -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber -ErrorAction Stop
+}
+elseif ($currentLetter -ne [string]$desiredLetter) {
+    # The volume kept a letter from an earlier mount. The caller asked for a
+    # specific letter, so move it instead of silently returning a different one.
     Set-Partition -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber -NewDriveLetter $desiredLetter -ErrorAction Stop
     $partition = Get-Partition -DiskNumber $diskNumber -PartitionNumber $partition.PartitionNumber -ErrorAction Stop
 }
@@ -729,5 +751,17 @@ mod tests {
         assert!(sanitize_label("My Disk").is_ok());
         assert!(sanitize_label("My-Disk_1").is_ok());
         assert!(sanitize_label("x'; Remove-Item C:\\").is_err());
+    }
+
+    /// `Set-Disk` has separate parameter sets for `-IsOffline` and
+    /// `-IsReadOnly`. Supplying both in one call makes PowerShell fail with
+    /// "Parameter set cannot be resolved", which blocked every mount.
+    #[test]
+    fn set_disk_clears_offline_and_readonly_in_separate_calls() {
+        assert!(FORMAT_VOLUME_SCRIPT
+            .contains("Set-Disk -Number $diskNumber -IsOffline $false -ErrorAction Stop"));
+        assert!(FORMAT_VOLUME_SCRIPT
+            .contains("Set-Disk -Number $diskNumber -IsReadOnly $false -ErrorAction Stop"));
+        assert!(!FORMAT_VOLUME_SCRIPT.contains("-IsOffline $false -IsReadOnly $false"));
     }
 }

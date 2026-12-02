@@ -98,6 +98,23 @@ identifiable — for example `1.0.0+42`.
   assuming `./target`, which this workspace redirects to `C:\cargo-build`.
 
 ### Fixed
+- **Mounting a disk to Windows now works.** The volume formatter passed
+  `-IsOffline` and `-IsReadOnly` to `Set-Disk` in one call. Those switches
+  belong to different PowerShell parameter sets, so Windows rejected the call
+  with *"Parameter set cannot be resolved"* and every mount failed before the
+  disk was initialized. The two flags are now applied separately, and the
+  requested drive letter is reassigned if the volume kept a letter from an
+  earlier mount.
+- **A failed volume preparation now says why.** The formatter ran PowerShell
+  without capturing its output, so the application reported
+  `Windows volume preparation failed:` with nothing after the colon. Both
+  streams are captured now, and an empty failure is reported with the
+  PowerShell exit code instead of a blank reason.
+- **The disk card shows what the mount is doing.** The backend publishes
+  `Mounting`, `Formatting`, `Recovering`, and `Unmounting` before each stage,
+  and the window receives them on a new `disk-status` event rather than waiting
+  for the ten-second telemetry poll. The action buttons are disabled while the
+  disk is changing state.
 - **The Google Drive token helper no longer loses the refresh token when its
   window closes.** A window opened by double-clicking closed as soon as the
   script ended, so the token, or the reason the token exchange failed, could

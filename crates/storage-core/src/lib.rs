@@ -82,12 +82,19 @@ pub enum StorageEngineError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiskStatus {
     Connecting,
+    /// The VHDX is being attached and its volume prepared.
+    Mounting,
+    /// The attached volume is being partitioned, formatted, or assigned a
+    /// drive letter. A fresh 100 GiB volume spends most of its mount time here.
+    Formatting,
     Online,
     Degraded,
     Offline,
     Recovering,
     ReadOnly,
     Unmounted,
+    /// The VHDX is being detached from Windows.
+    Unmounting,
     NeedsAttention,
 }
 

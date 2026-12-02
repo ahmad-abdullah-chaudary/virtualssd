@@ -1,11 +1,14 @@
 export type DiskStatus =
   | 'Connecting'
+  | 'Mounting'
+  | 'Formatting'
   | 'Online'
   | 'Degraded'
   | 'Offline'
   | 'Recovering'
   | 'ReadOnly'
   | 'Unmounted'
+  | 'Unmounting'
   | 'NeedsAttention';
 
 export interface DiskTelemetry {

@@ -507,6 +507,50 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // ── Disk status stream ──────────────────────────────────────────────────────
+  //
+  // Mounting attaches the VHDX and formats a 100 GiB NTFS volume, which takes
+  // long enough that a ten-second poll would make the card look frozen. The
+  // backend pushes every transition: Mounting, Formatting, Online, Unmounting.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+      return;
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const stop = await listen<DiskTelemetry>('disk-status', (event) => {
+          if (disposed) return;
+          const telemetry = event.payload;
+          setDisks((prev) => {
+            const index = prev.findIndex((disk) => disk.disk_id === telemetry.disk_id);
+            if (index === -1) return [...prev, telemetry];
+            const next = prev.slice();
+            next[index] = telemetry;
+            return next;
+          });
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.info(`[VirtualSSD] disk status stream unavailable: ${msg}`);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // ── Disk actions ────────────────────────────────────────────────────────────
   const handleMountToggle = async (diskId: string, currentStatus: string) => {
     try {

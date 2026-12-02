@@ -53,6 +53,10 @@ export const DisksPage: React.FC<DisksPageProps> = ({
 }) => {
   const [selectedId, setSelectedId] = useState<string | null>(disks[0]?.disk_id ?? null);
   const selectedDisk = disks.find((d) => d.disk_id === selectedId) ?? disks[0];
+  const selectedDiskBusy =
+    selectedDisk?.status === 'Mounting' ||
+    selectedDisk?.status === 'Formatting' ||
+    selectedDisk?.status === 'Unmounting';
   const [isSyncingId, setIsSyncingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DiskTelemetry | null>(null);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
@@ -153,6 +157,10 @@ export const DisksPage: React.FC<DisksPageProps> = ({
         <div className="lg:col-span-5 flex flex-col gap-3">
           {disks.map((disk) => {
             const isOnline = disk.status === 'Online';
+            const isBusy =
+              disk.status === 'Mounting' ||
+              disk.status === 'Formatting' ||
+              disk.status === 'Unmounting';
             const isSelected = disk.disk_id === selectedDisk?.disk_id;
             const allocPct = disk.total_chunks > 0
               ? Math.min(100, Math.round((disk.allocated_chunks / disk.total_chunks) * 100))
@@ -248,7 +256,7 @@ export const DisksPage: React.FC<DisksPageProps> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   <button
                     onClick={() => handleSyncAction(selectedDisk.disk_id)}
-                    disabled={isSyncingId === selectedDisk.disk_id || selectedDisk.status === 'Online'}
+                    disabled={isSyncingId === selectedDisk.disk_id || selectedDisk.status === 'Online' || selectedDiskBusy}
                     title={selectedDisk.status === 'Online' ? 'Unmount the disk before mirroring its VHDX snapshot' : 'Mirror the unmounted VHDX snapshot to the provider'}
                     className="bg-white border border-black/[0.08] hover:bg-zinc-50 text-zinc-800 font-semibold text-xs px-4 py-2.5 rounded-full transition-all shadow-xs flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
@@ -264,6 +272,7 @@ export const DisksPage: React.FC<DisksPageProps> = ({
                     disabled={
                       isSyncingId === selectedDisk.disk_id ||
                       selectedDisk.status !== 'Online' ||
+                      selectedDiskBusy ||
                       !elevated
                     }
                     title={
@@ -281,7 +290,10 @@ export const DisksPage: React.FC<DisksPageProps> = ({
 
                   <button
                     onClick={() => onMountToggle(selectedDisk.disk_id, selectedDisk.status)}
-                    disabled={selectedDisk.encryption_enabled && !selectedDisk.encryption_key_present}
+                    disabled={
+                      selectedDiskBusy ||
+                      (selectedDisk.encryption_enabled && !selectedDisk.encryption_key_present)
+                    }
                     title={
                       selectedDisk.encryption_enabled && !selectedDisk.encryption_key_present
                         ? 'Import the recovery key before mounting this encrypted disk'
@@ -293,7 +305,11 @@ export const DisksPage: React.FC<DisksPageProps> = ({
                         : 'bg-[#18191d] text-white hover:bg-black'
                     }`}
                   >
-                    {selectedDisk.status === 'Online' ? 'Dismount Device' : 'Mount to Windows (V:)'}
+                    {selectedDiskBusy
+                      ? `${selectedDisk.status}…`
+                      : selectedDisk.status === 'Online'
+                        ? 'Dismount Device'
+                        : 'Mount to Windows (V:)'}
                   </button>
                 </div>
               </div>

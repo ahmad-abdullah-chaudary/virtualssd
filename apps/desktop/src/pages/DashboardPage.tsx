@@ -351,6 +351,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <div className="flex flex-col divide-y divide-black/[0.04]">
                 {disks.map((disk) => {
                   const isOnline = disk.status === 'Online';
+                  const isBusy =
+                    disk.status === 'Mounting' ||
+                    disk.status === 'Formatting' ||
+                    disk.status === 'Unmounting';
                   return (
                     <div
                       key={disk.disk_id}
@@ -383,8 +387,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => onSync(disk.disk_id)}
+                          disabled={isBusy}
                           title="Force chunk sync"
-                          className="bg-[#f4f5f8] hover:bg-zinc-200 text-zinc-800 font-semibold text-xs px-3 py-1.5 rounded-full flex items-center gap-1.5 transition-all"
+                          className="bg-[#f4f5f8] hover:bg-zinc-200 text-zinc-800 font-semibold text-xs px-3 py-1.5 rounded-full flex items-center gap-1.5 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <RefreshCw className="w-3 h-3 text-zinc-600" />
                           <span>Sync</span>
@@ -392,13 +397,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
                         <button
                           onClick={() => onMountToggle(disk.disk_id, disk.status)}
-                          className={`font-semibold text-xs px-4 py-1.5 rounded-full transition-all ${
+                          disabled={isBusy}
+                          className={`font-semibold text-xs px-4 py-1.5 rounded-full transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                             isOnline
                               ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
                               : 'bg-[#18191d] hover:bg-black text-white'
                           }`}
                         >
-                          {isOnline ? 'Dismount' : 'Mount V:'}
+                          {isBusy ? `${disk.status}…` : isOnline ? 'Dismount' : 'Mount V:'}
                         </button>
                       </div>
                     </div>
